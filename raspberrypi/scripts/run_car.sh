@@ -30,6 +30,17 @@ fi
 source "$REPO_ROOT/scripts/_dds_peer.sh"
 setup_dds_peer "${1:-}"
 
+# PC 远程模式：WiFi 省电会让 50Hz 遥测延迟抖动 100~300ms，启动时提个醒。
+# 只是提示，不改配置（改它要 root）。
+if [ -n "${1:-}" ] && command -v iw >/dev/null 2>&1; then
+    _WIFI_IF="$(iw dev 2>/dev/null | awk '/Interface/ {print $2; exit}')"
+    if [ -n "$_WIFI_IF" ] && \
+       iw dev "$_WIFI_IF" get power_save 2>/dev/null | grep -q 'Power save: on'; then
+        echo "[!] ${_WIFI_IF} 的 WiFi 省电还开着：远程上位机的遥测会抖（100~300ms）。" >&2
+        echo "    关掉它（持久生效）：sudo bash $REPO_ROOT/scripts/tune_wifi.sh" >&2
+    fi
+fi
+
 # 修复 ament_python 可执行文件路径：本环境 colcon 装到 bin/，Lyrical 只在 lib/<pkg>/ 里找。
 # 幂等，colcon build 之后 / ros2 launch 报 libexec 不存在时也靠它自愈。
 bash "$REPO_ROOT/scripts/mk_libexec.sh"

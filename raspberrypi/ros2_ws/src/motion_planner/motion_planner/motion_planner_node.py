@@ -42,11 +42,20 @@
   cam      {"cmd":"cam",    "deg":0}           相机舵机
   enable   {"cmd":"enable", "en":true}         使能/失能电机
   delay    {"cmd":"delay",  "ms":1000}         原地等多少毫秒
+  init     {"cmd":"init", "x_m":0.0, "y_m":0.0, "yaw_deg":180}
+           直接把里程计写成给定值：执行瞬间车所在的物理位置 = (x,y,yaw)。
+           发 /set_odom，由 f407_bridge 改偏移（不改 F407 固件），/odom 下一帧
+           就变成目标值；确认生效后才继续。yaw_deg 可省略 = 保持当前航向。
+           放在发车/启停区，用已知的起点 odom 清掉累计漂移。失败/超时（默认 3s）
+           会按实际里程计继续，不中断序列。
   calibrate{"cmd":"calibrate","x_m":-2.169,"y_m":1.061}
            圆环工位视觉矫正：vision_node 的 calibrate 业务识别三圆环，小步驱动底盘把
-           中间环对到标定基准，对准后通过 /set_odom 把里程计重置到"圆环坐标
-           (+对准偏移)"——清除累计里程计误差。x_m/y_m 是中间圆环的里程计坐标
-           （米）。失败/超时就跳过这一条，不中断任务。
+           中间环对到标定基准，对准后通过 /set_odom 把里程计写成给定值——清除
+           累计里程计误差。x_m/y_m 是【车体对准后应处的里程计坐标】（米），不是
+           圆环自身的坐标。可选 "yaw_deg": 180：写就把校准后车体航向一并锚定（里程计系，
+           度），不写就沿用 calibrate.json 的 align_yaw_deg（空 = 只修位置不修
+           航向）。显式写 "yaw_deg": "" 可强制不修航向、覆盖 JSON 里的值。
+           失败/超时就跳过这一条，不中断任务。
   comment  {"cmd":"comment","text":"..."}      注释，什么都不做
 
   ===== 复杂动作（本次新增，给节点动作序列用） =====
@@ -276,6 +285,9 @@ class MotionPlannerNode(Node):
 
         # ---- 发布的话题（本节点 -> 其他节点） ----
         self._pub_pose = self.create_publisher(Pose2D, '/cmd_pose', 10)                     # 位姿目标
+        # init 指令：直接写里程计。f407_bridge 收下后把"当前位姿"定义成给定值
+        # （和 calibrate 收官走的是同一条路，只是不需要视觉）。
+        self._pub_set_odom = self.create_publisher(Pose2D, '/set_odom', 10)
         self._pub_servo = self.create_publisher(Float32MultiArray, '/cmd_servo', 10)        # 舵机 [夹爪,托盘,相机]
         self._pub_gimbal = self.create_publisher(Float32MultiArray, '/cmd_gimbal', 10)      # 云台 [yaw,lift,extend]
         self._pub_enable = self.create_publisher(Bool, '/cmd_enable', 10)                   # 使能
@@ -328,6 +340,13 @@ class MotionPlannerNode(Node):
         # 圆环视觉矫正（calibrate 指令）等待状态
         self._fix_result = None     # vision_node calibrate 业务回传的 JSON
         self._fix_deadline = 0.0    # 矫正超时时刻
+
+        # 里程计初始化（init 指令）等待状态
+        self._init_target = (0.0, 0.0, None)   # (x m, y m, yaw rad/None=保持)
+        self._init_deadline = 0.0              # 等 /odom 变成目标值的超时时刻
+        self._init_last_pub = 0.0              # 上次重发 /set_odom 的时刻
+        self._init_tol_xy = 0.005              # 确认生效的容差：5mm
+        self._init_tol_yaw = 0.02              # 约 1.1°
 
         # 任务码占位符表：{'b1c1': 4, 'b1p1': 3, ...}，来自 /task_code_decoded
         self._task_params = {}
@@ -908,6 +927,48 @@ class MotionPlannerNode(Node):
                     f'{result.get("reason", "未知原因")}，跳过（里程计未重置）')
             self.phase = 'stepping'
             return
+        if self.phase == 'odom_init':
+            # init：把当前位姿定义成给定 odom 值。f407_bridge 收 /set_odom 后
+            # 改偏移，/odom 下一帧就会变成目标值；这里等它真的变了再放行，
+            # 避免"桥接节点还没收到 F407 原始里程计、丢弃了这条"时继续按错误
+            # 位姿执行后续相对动作。
+            tx, ty, tyaw = self._init_target
+            odom = self.odom
+            if odom is None:
+                if self._now() > self._init_deadline:
+                    self._publish_state(
+                        f'[{self.index+1}/{len(self.commands)}] init 超时：'
+                        '还没收到 /odom，里程计未重置')
+                    self.phase = 'stepping'
+                return
+            if tyaw is None:
+                tyaw = odom[2]          # 不写 yaw = 保持当前航向
+            if (abs(odom[0] - tx) <= self._init_tol_xy
+                    and abs(odom[1] - ty) <= self._init_tol_xy
+                    and abs(self._angle_diff(odom[2], tyaw))
+                    <= self._init_tol_yaw):
+                self.tx, self.ty, self.tyaw = odom[0], odom[1], odom[2]
+                self._publish_state(
+                    f'[{self.index+1}/{len(self.commands)}] 里程计已初始化：'
+                    f'({odom[0]:+.3f},{odom[1]:+.3f})m '
+                    f'{math.degrees(odom[2]):+.1f}°')
+                self.phase = 'stepping'
+                return
+            if self._now() > self._init_deadline:
+                # 超时：不改内部目标（否则后续相对动作会按目标而不是实际算），
+                # 一律以实际里程计为准。
+                self.tx, self.ty, self.tyaw = odom[0], odom[1], odom[2]
+                self._publish_state(
+                    f'[{self.index+1}/{len(self.commands)}] init 超时：'
+                    f'/odom 仍是 ({odom[0]:+.3f},{odom[1]:+.3f})m '
+                    f'{math.degrees(odom[2]):+.1f}°，按实际位姿继续')
+                self.phase = 'stepping'
+                return
+            # 每 100ms 重发一次：桥接节点收到首帧原始里程计后才会接受 /set_odom
+            if self._now() - self._init_last_pub >= 0.1:
+                self._init_last_pub = self._now()
+                self._publish_set_odom(tx, ty, tyaw)
+            return
         if self.phase == 'moving':
             if not self._arrived_xy():   # 位置还没到，继续平移
                 if self.move_deadline and self._now() > self.move_deadline:
@@ -1202,6 +1263,38 @@ class MotionPlannerNode(Node):
             self.deadline = self._now() + float(cmd.get('ms', 0)) / 1000.0
             self._publish_state(f'[{self.index+1}/{len(self.commands)}] 等待 {cmd.get("ms", 0)}ms')
             self.phase = 'waiting'
+        elif name == 'init':          # 直接写里程计：当下车所在处 = 给定 odom
+            try:
+                ix = float(cmd['x_m'])
+                iy = float(cmd['y_m'])
+            except (KeyError, TypeError, ValueError):
+                self._publish_state(
+                    f'[{self.index+1}/{len(self.commands)}] init 需要 x_m,y_m，跳过')
+                self.phase = 'stepping'
+                return
+            raw_yaw = cmd.get('yaw_deg')
+            try:
+                iyaw = (None if raw_yaw in (None, '')
+                        else math.radians(float(raw_yaw)))
+            except (TypeError, ValueError):
+                self._publish_state(
+                    f'[{self.index+1}/{len(self.commands)}] init 的 yaw_deg 无效'
+                    f'（{raw_yaw!r}），跳过')
+                self.phase = 'stepping'
+                return
+            self._init_target = (ix, iy, iyaw)
+            try:
+                init_timeout = float(cmd.get('timeout_s', 3.0))
+            except (TypeError, ValueError):
+                init_timeout = 3.0
+            self._init_deadline = self._now() + max(0.5, init_timeout)
+            self._init_last_pub = 0.0
+            self._publish_state(
+                f'[{self.index+1}/{len(self.commands)}] 里程计初始化 → '
+                f'({ix:+.3f},{iy:+.3f})m '
+                + ('保持当前航向' if iyaw is None
+                   else f'{math.degrees(iyaw):+.1f}°'))
+            self.phase = 'odom_init'
         elif name == 'gimbal':        # 云台三轴绝对角（默认阻塞等到位）
             a = Float32MultiArray()
             a.data = [float(cmd.get('yaw_deg', 0.0)),
@@ -1382,18 +1475,34 @@ class MotionPlannerNode(Node):
                 ry = float(cmd.get('y_m'))
             except (TypeError, ValueError):
                 self._publish_state(
-                    f'[{self.index+1}/{len(self.commands)}] calibrate 需要圆环里程计坐标 '
-                    f'x_m,y_m，参数缺失，跳过')
+                    f'[{self.index+1}/{len(self.commands)}] calibrate 需要 x_m,y_m'
+                    f'（车体对准后应处的里程计坐标），参数缺失，跳过')
                 return
-            self._fix_result = None
-            self._vision_expected = 'calibrate'
             vargs = {'x_m': rx, 'y_m': ry}
             # 可选：中间圆环的目标像素 / 单次超时。不写就用 calibrate.json 的默认值。
             for key in ('target_x', 'target_y', 'timeout_s'):
                 if key in cmd and cmd[key] not in (None, ''):
                     vargs[key] = cmd[key]
+            # 可选 yaw：写了就把校准后车体航向（里程计系，度）一并锚定；不写就
+            # 沿用 calibrate.json 的 align_yaw_deg（空 = 只修位置不修航向）。
+            # 显式写空串/None = 强制不修航向，覆盖 JSON 里的旧值。
+            # 先解析完再置 _vision_expected：解析失败时不能留下挂起状态。
+            if 'yaw_deg' in cmd or 'align_yaw_deg' in cmd:
+                raw_yaw = cmd.get('yaw_deg', cmd.get('align_yaw_deg'))
+                if raw_yaw in (None, ''):
+                    vargs['align_yaw_deg'] = ''
+                else:
+                    try:
+                        vargs['align_yaw_deg'] = float(raw_yaw)
+                    except (TypeError, ValueError):
+                        self._publish_state(
+                            f'[{self.index+1}/{len(self.commands)}] calibrate 的 '
+                            f'yaw_deg 无效（{raw_yaw!r}），跳过')
+                        return
             if isinstance(cmd.get('args'), dict):
                 vargs.update(cmd['args'])
+            self._fix_result = None
+            self._vision_expected = 'calibrate'
             self._vision_command('calibrate', vargs)
             self._fix_deadline = self._now() + self.calibrate_timeout_s
             self._publish_state(
@@ -2125,6 +2234,14 @@ class MotionPlannerNode(Node):
     def _angle_diff(a: float, b: float) -> float:
         """两个角度的差，结果归一化到 (-π, π]（处理 ±180° 环绕）。"""
         return (a - b + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _publish_set_odom(self, x, y, yaw):
+        """把当前位姿定义成 (x,y,yaw)（交给 f407_bridge 改偏移）。"""
+        p = Pose2D()
+        p.x = float(x)
+        p.y = float(y)
+        p.theta = float(yaw)
+        self._pub_set_odom.publish(p)
 
     def _publish_pose(self, x, y, yaw):
         p = Pose2D()

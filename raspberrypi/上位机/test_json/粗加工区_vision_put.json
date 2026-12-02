@@ -16,8 +16,9 @@
     },
     {
       "cmd": "calibrate",
-      "x_m": 1.0,
-      "y_m": 1.0
+      "x_m": 1.037,
+      "y_m": 2.02,
+      "yaw_deg": 0.0
     },
     {
       "cmd": "gripper",

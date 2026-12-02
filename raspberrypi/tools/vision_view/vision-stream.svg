@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- “视觉画面”桌面图标：深色底 + 摄像头镜头 + 无线信号 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2634"/>
+      <stop offset="1" stop-color="#0d131a"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="48" ry="48" fill="url(#bg2)"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" ry="48" fill="none" stroke="#2c3a4a" stroke-width="3"/>
+
+  <!-- 镜头外壳 -->
+  <rect x="52" y="86" width="118" height="84" rx="14" fill="none" stroke="#4FC3F7" stroke-width="9"/>
+  <!-- 镜头 -->
+  <circle cx="111" cy="128" r="27" fill="none" stroke="#FFB74D" stroke-width="9"/>
+  <circle cx="111" cy="128" r="8" fill="#FFB74D"/>
+
+  <!-- 取景器小方框 -->
+  <rect x="150" y="60" width="26" height="18" rx="4" fill="none" stroke="#4FC3F7" stroke-width="6"/>
+
+  <!-- 无线信号 -->
+  <g fill="none" stroke="#4FC3F7" stroke-width="7" stroke-linecap="round">
+    <path d="M196 96 a26 26 0 0 1 0 52"/>
+    <path d="M210 84 a42 42 0 0 1 0 76"/>
+  </g>
+</svg>

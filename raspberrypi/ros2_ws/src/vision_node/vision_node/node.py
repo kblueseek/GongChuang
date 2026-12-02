@@ -38,12 +38,14 @@ from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Float32MultiArray, String
 from nav_msgs.msg import Odometry
 from car_interfaces.msg import Pose2D
 
 from .business import BUSINESSES, BusinessContext
 from .camera import Camera
+from .video_stream import MjpegStreamer, PreviewSink
 from . import businesses as _businesses  # noqa: F401  （import 时自动注册所有业务）
 
 
@@ -74,6 +76,11 @@ class VisionNode(Node):
         self.declare_parameter('headless', True)
         self.declare_parameter('idle_grab_hz', 10.0)
         self.declare_parameter('camera_retry_s', 1.0)
+        # 浏览器看画面（MJPEG）。stream_port=0 关掉；没人看时不编码，几乎零开销。
+        self.declare_parameter('stream_port', 8081)
+        self.declare_parameter('stream_fps', 8.0)
+        self.declare_parameter('stream_quality', 60)
+        self.declare_parameter('stream_width', 640)
 
         vision_dir = str(self.get_parameter('vision_dir').value).strip()
         if not vision_dir:
@@ -130,9 +137,55 @@ class VisionNode(Node):
         self._pub_result = self.create_publisher(String, '/vision/result', 10)
         self._pub_status = self.create_publisher(String, '/vision/status', 10)
 
+        # ---------------- 视觉参数同步（PC 上位机远程调参） ----------------
+        # 上位机在 PC 上跑时，PID 滑杆只写它本机的 JSON，Pi 上的视觉读不到。
+        # 这里开一个通道：
+        #   /vision/config_set    ← {"file": "track_pid.json", "patch": {key: value}}
+        #   /vision/config_state  → {"file": ..., "data": {...}}
+        # config_state 用 TRANSIENT_LOCAL：GUI 后启动也能立刻拿到 Pi 上的真实值。
+        self._cfg_dir = self.vision_dir / 'config'
+        self._cfg_files = ('track_pid.json', 'vision_put.json', 'calibrate.json')
+        _cfg_qos = QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._pub_config = self.create_publisher(
+            String, '/vision/config_state', _cfg_qos)
+        self.create_subscription(
+            String, '/vision/config_set', self._cb_config_set, 10)
+        # 启动先把三份参数广播出去，PC 上位机连上后显示的就是 Pi 正在用的值
+        for _name in self._cfg_files:
+            _data = self._read_config(_name)
+            if _data is not None:
+                self._pub_config.publish(String(data=json.dumps(
+                    {'file': _name, 'data': _data}, ensure_ascii=False)))
+
+        # ---------------- 浏览器看画面（MJPEG，按需） ----------------
+        # 放在摄像头之前：摄像头读帧时要回调到这里。
+        self.streamer = None
+        self._preview_sink = None
+        _stream_port = int(self.get_parameter('stream_port').value)
+        if _stream_port > 0:
+            try:
+                self.streamer = MjpegStreamer(
+                    port=_stream_port,
+                    fps=float(self.get_parameter('stream_fps').value),
+                    quality=int(self.get_parameter('stream_quality').value),
+                    max_width=int(self.get_parameter('stream_width').value),
+                    rotate=self.cam_rotation,
+                )
+                self._preview_sink = PreviewSink(self.streamer)
+                self.get_logger().info(
+                    f'视觉推流已开启：http://<Pi 的 IP>:{_stream_port}/ '
+                    '（没有浏览器连接时不编码）')
+            except Exception as error:      # noqa: BLE001 - 端口占用不影响视觉
+                self.get_logger().warning(
+                    f'推流端口 {_stream_port} 启动失败：{error}'
+                    '（视觉业务不受影响，只是没有网页画面）')
+
         # ---------------- 摄像头 ----------------
         self.camera = None
         self._cam_retry_t = 0.0
+        self._cam_fail = 0
         self._last_idle = 0.0
 
         # ---------------- 调度状态 ----------------
@@ -201,6 +254,59 @@ class VisionNode(Node):
     def send_tune(self, param_id: int, value: float):
         self._pub_tune.publish(
             Float32MultiArray(data=[float(param_id), float(value)]))
+
+    # ---------------- 视觉参数文件同步 ----------------
+
+    def _read_config(self, name: str):
+        """读 vision/config/<name>；文件不存在或不是 JSON 对象时返回 None。"""
+        try:
+            with open(self._cfg_dir / name, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:  # noqa: BLE001 - 文件缺失是正常情况
+            return None
+
+    def _cb_config_set(self, msg):
+        """PC 上位机调参：按 patch 合并写回 Pi 上的 JSON，再广播完整内容。
+
+        用 patch 而不是整份文件覆盖：上位机界面里那些没拖过的键是启动时的
+        快照，全量回写会把 Pi 上运行中被别的程序/手改的值覆盖掉。
+        """
+        try:
+            payload = json.loads(msg.data)
+        except Exception as error:  # noqa: BLE001
+            self.get_logger().warning(f'/vision/config_set 不是 JSON：{error}')
+            return
+        if not isinstance(payload, dict):
+            return
+        name = str(payload.get('file') or '')
+        if name not in self._cfg_files:
+            self.get_logger().warning(
+                f'拒绝未知的视觉参数文件：{name!r}（只允许 {self._cfg_files}）')
+            return
+        patch = payload.get('patch')
+        if not isinstance(patch, dict) or not patch:
+            return
+
+        data = self._read_config(name) or {}
+        data.update(patch)
+        path = self._cfg_dir / name
+        tmp = path.with_name(path.name + '.tmp')
+        try:
+            self._cfg_dir.mkdir(parents=True, exist_ok=True)
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)       # 原子替换：业务正在读也不会读到半个文件
+        except Exception as error:  # noqa: BLE001
+            self.get_logger().error(f'写入 {path} 失败：{error}')
+            return
+
+        self.get_logger().info(
+            '上位机调参已同步 ' + name + '：' + ', '.join(
+                f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}'
+                for k, v in patch.items()))
+        self._pub_config.publish(String(data=json.dumps(
+            {'file': name, 'data': data}, ensure_ascii=False)))
 
     # ---------------- 命令 ----------------
 
@@ -277,10 +383,31 @@ class VisionNode(Node):
         self._last_idle = now
         cam = self._ensure_camera()
         if cam is not None:
+            ok = True
             try:
-                cam.grab()      # 排空 V4L2 队列，业务第一帧就是新画面
+                if self.streamer is not None and self.streamer.has_clients():
+                    # 有人在看网页：read() 会通过 on_frame 把画面推出去。
+                    ok, _ = cam.read()
+                else:
+                    ok = cam.grab()  # 没人看：只排空 V4L2 队列，业务第一帧就是新画面
             except Exception:   # noqa: BLE001 - 单帧失败不影响节点
-                pass
+                ok = False
+            # 摄像头被 USB 复位/掉线后，cv2 的句柄不会自己恢复。
+            # 连续失败就释放，交给 _ensure_camera 重开。
+            if ok:
+                self._cam_fail = 0
+            else:
+                self._cam_fail += 1
+                if self._cam_fail >= 5:
+                    self.get_logger().warning('摄像头连续读取失败，释放并重开')
+                    cam.release()
+                    self.camera = None
+                    self._cam_fail = 0
+
+    def _on_camera_frame(self, frame):
+        """摄像头每读到一帧都会走这里；没人看网页时 push() 立即返回。"""
+        if self.streamer is not None:
+            self.streamer.push(frame)
 
     def _ensure_camera(self):
         if self.camera is not None and not self.camera.closed:
@@ -291,6 +418,8 @@ class VisionNode(Node):
         self._cam_retry_t = now + self._cam_retry_s
         try:
             self.camera = Camera(self.device, self.width, self.height, self.fps)
+            # 每读一帧推一次（按需：没浏览器连接时内部直接返回）
+            self.camera.on_frame = self._on_camera_frame
             self.get_logger().info(
                 f'摄像头已打开：{self.device} '
                 f'{self.width}x{self.height}@{self.fps:g}')
@@ -336,6 +465,7 @@ class VisionNode(Node):
             headless=self.headless, device=self.device,
             width=self.width, height=self.height, fps=self.fps,
             cam_rotation=self.cam_rotation,
+            preview=self._preview_sink,
         )
 
         result = {}
@@ -397,6 +527,9 @@ class VisionNode(Node):
         self._stop.set()
         if self._worker is not None:
             self._worker.join(timeout=2.0)
+        if self.streamer is not None:
+            self.streamer.shutdown()
+            self.streamer = None
         if self.camera is not None:
             self.camera.release()
             self.camera = None

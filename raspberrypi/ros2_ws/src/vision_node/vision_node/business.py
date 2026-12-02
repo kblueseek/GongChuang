@@ -41,6 +41,10 @@ class BusinessContext:
     fps: float = 30.0
     cam_rotation: int = 180
     config: Dict[str, Any] = field(default_factory=dict)
+    # 浏览器预览入口（有客户端时 active() 为 True）。
+    # 用法：ctx.preview is not None and ctx.preview.active() 再画图，
+    # 画完 ctx.preview(vis) 把这一帧推给浏览器。
+    preview: Any = None
 
 
 # name -> Business 子类。节点启动时只认这里的东西。

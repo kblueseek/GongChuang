@@ -16,20 +16,52 @@
 set -eo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ROS_DISTRO="${ROS_DISTRO:-lyrical}"
+
+# ROS 发行版：显式设了就用；否则优先 lyrical（树莓派），没有就取 /opt/ros 下的第一个。
+# PC 上装的可能是 humble/jazzy，自动适配，不用每次 export。
+if [ -z "${ROS_DISTRO:-}" ]; then
+    if [ -f /opt/ros/lyrical/setup.bash ]; then
+        ROS_DISTRO=lyrical
+    else
+        ROS_DISTRO="$(ls /opt/ros 2>/dev/null | head -n1 || true)"
+    fi
+fi
+if [ -z "${ROS_DISTRO:-}" ] || [ ! -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]; then
+    echo "[!] 没找到 ROS2（/opt/ros 下没有可用发行版）。" >&2
+    echo "    先装 ROS2，或用 ROS_DISTRO=jazzy bash scripts/run_gui.sh 指定。" >&2
+    exit 1
+fi
 
 # 两边必须一致；树莓派上默认是 0，除非显式设了别的值。
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 
 source "/opt/ros/${ROS_DISTRO}/setup.bash"
 
-# 本机可能只构建过 car_interfaces（不需要树莓派上那堆节点包），
-# 没构建过就自动构建，省得 clone 下来第一次跑就报 import 错。
+# 本机可能只构建过 car_interfaces（不需要树莓派上那堆节点包）。
+# 两种要重建的情况：
+#   ① 从没构建过；
+#   ② build/install 是从别的机器拷来的（架构 / Python 版本不同，import 会失败）。
+_need_build=0
 if [ ! -f "$REPO_ROOT/ros2_ws/install/setup.bash" ]; then
-    echo "[i] 工作空间还没构建过，先构建 car_interfaces ……"
-    ( cd "$REPO_ROOT/ros2_ws" && colcon build --packages-select car_interfaces )
+    _need_build=1
+else
+    # shellcheck disable=SC1090
+    source "$REPO_ROOT/ros2_ws/install/setup.bash" 2>/dev/null || _need_build=1
+    python3 -c 'import car_interfaces' >/dev/null 2>&1 || _need_build=1
 fi
-source "$REPO_ROOT/ros2_ws/install/setup.bash"
+if [ "$_need_build" -eq 1 ]; then
+    echo "[i] car_interfaces 不可用（没构建过，或是从别的机器拷来的 build/install），重新构建 ……"
+    if ! command -v colcon >/dev/null 2>&1; then
+        echo "[!] 没装 colcon：sudo apt install python3-colcon-common-extensions" >&2
+        exit 1
+    fi
+    # 只清 car_interfaces：别的包在本机也用不上，避免误伤。
+    rm -rf "$REPO_ROOT/ros2_ws/build/car_interfaces" \
+           "$REPO_ROOT/ros2_ws/install/car_interfaces"
+    ( cd "$REPO_ROOT/ros2_ws" \
+      && colcon build --packages-select car_interfaces --symlink-install )
+    source "$REPO_ROOT/ros2_ws/install/setup.bash"
+fi
 
 # 可选：第一个参数是树莓派 IP，传了就强制单播发现。
 source "$REPO_ROOT/scripts/_dds_peer.sh"
@@ -54,6 +86,12 @@ if [ -z "${XAUTHORITY:-}" ]; then
             fi
         done
     fi
+fi
+
+# 新装的 PC 上常见：有 ROS、有图形界面，但没装 tkinter。
+if ! python3 -c 'import tkinter' >/dev/null 2>&1; then
+    echo "[!] 缺 tkinter：sudo apt install python3-tk" >&2
+    exit 1
 fi
 
 # 连不上就明确说清楚，别让 tkinter 甩一屏 traceback。

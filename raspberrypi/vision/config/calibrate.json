@@ -1,8 +1,5 @@
 {
-  "_comment": "calibrate 业务（vision_node）的现场参数。上位机『视觉矫正 PID』页直接读写这份文件；vision_node/businesses/calibrate.py 每次开始前读它。动作序列的 calibrate args 里写了同名项时以序列为准。",
-  "_offset": "对准后 车体里程计坐标 − 圆环里程计坐标（米）。默认 0 = 对准位置就是圆环坐标。",
-  "align_offset_x_m": 0.0,
-  "align_offset_y_m": 0.0,
+  "_comment": "calibrate 业务（vision_node）的现场参数。上位机『视觉矫正 PID』页直接读写这份文件；vision_node/businesses/calibrate.py 每次开始前读它。动作序列的 calibrate args 里写了同名项时以序列为准。序列里填的 x_m/y_m 是【车体对准后应处的里程计坐标】，不是圆环坐标。",
   "_align_yaw": "对准后车体航向（度）。留空 = 只修位置、不修航向。GUI 面板不提供滑杆，直接改这里。",
   "align_yaw_deg": "",
   "_target": "中间圆环要对到的画面像素。不写/空 = 用 ring_station_detector.json 的参考环心（633.5, 321.6）。当前安装方向下实测调好的值是 (595, 348)。",

@@ -25,8 +25,10 @@
       动作不只有给 407 的指令，还能：
         · script        启动任意程序（例如视觉识别窗口、标定脚本）；
         · align         跑视觉程序并读回 JSON，用视觉结果修正小车位姿；
+        · init          直接写里程计：把车当前物理位置定义成给定 odom（不靠视觉），
+                        发车前在启停区清漂移；
         · calibrate     圆环工位视觉矫正：识别三圆环并把中间环对到画面基准，
-                        然后把 407 里程计重置到对准位置（参数 = 圆环 odom x,y）；
+                        然后把里程计写成给定值（参数 = 车体对准后应处的 odom）；
         · vision_pick   视觉识别物料后自动执行定点抓取；
         · pick / place  抓取/放置宏（云台+夹爪+延时）。
 
@@ -103,6 +105,7 @@ from collections import deque
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from car_interfaces.msg import Pose2D
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -178,10 +181,18 @@ COMMAND_TYPES = {
     'cam':       {'params': 'deg', 'hint': '相机角度(0~180)'},
     'enable':    {'params': 'en', 'hint': 'true=使能 / false=失能'},
     'delay':     {'params': 'ms', 'hint': '原地等待毫秒数'},
-    'calibrate': {'params': 'x_m,y_m', 'hint': '圆环工位视觉矫正：中间圆环的里程计坐标(米)，'
-                 '例：-2.169,1.061。由 vision_node 的 calibrate 业务用共享摄像头识别三个圆环，'
-                 '小步动车把中间环对到画面标定基准，然后把 407 里程计重置到对准位置，'
-                 '清除累计误差。失败/超时会跳过这一条。'
+    'init':      {'params': 'x_m,y_m[,yaw_deg]',
+                 'hint': '直接写里程计（发 /set_odom）：执行瞬间车所在的物理位置 = '
+                 '这里填的 odom 坐标 (米, 米, 度)。不靠视觉、不靠圆环，放在发车/启停区'
+                 '把累计漂移一次清掉。yaw_deg 可省略 = 保持当前航向。执行时会等 /odom '
+                 '真的变成目标值（默认最多 3s）再走下一条。'},
+    'calibrate': {'params': 'x_m,y_m[,yaw_deg]',
+                 'hint': '圆环工位视觉矫正：填入"车体对准后应该处在的里程计坐标"(米)，'
+                 '例：2.0,1.0。由 vision_node 的 calibrate 业务用共享摄像头识别三个圆环，'
+                 '小步动车把中间环对到画面标定基准，然后把这个 odom 坐标写进 /set_odom，'
+                 '清除累计误差。第三个参数 yaw_deg 可选：填了就把校准后车体航向(度)一并写入 '
+                 'odom；不填则沿用 calibrate.json 的 align_yaw_deg（通常为空 = 只修位置、'
+                 '不动航向）。失败/超时会跳过这一条。'
                  '不要再同时跑旧的 vision/main.py（会抢摄像头）'},
     'comment':   {'params': 'text', 'hint': '注释文本(可含逗号)'},
 
@@ -309,11 +320,22 @@ def cmd_to_text(cmd: dict) -> str:
         return f"使能 {'开' if cmd.get('en', True) else '关'}"
     if name == 'delay':
         return f"等待 {cmd.get('ms', 0)} ms"
+    if name == 'init':
+        text = (f"里程计初始化 → odom=({cmd.get('x_m', 0):+.3f}, "
+                f"{cmd.get('y_m', 0):+.3f})m")
+        if cmd.get('yaw_deg') not in (None, ''):
+            text += f" {float(cmd['yaw_deg']):+.1f}°"
+        else:
+            text += " 保持航向"
+        return text
     if name == 'calibrate':
         if 'x_m' in cmd or 'y_m' in cmd:
-            return (f"视觉矫正 圆环odom=({cmd.get('x_m', 0):+.3f}, "
+            text = (f"视觉矫正 车体odom=({cmd.get('x_m', 0):+.3f}, "
                     f"{cmd.get('y_m', 0):+.3f})m")
-        return "视觉矫正（未填圆环坐标）"
+            if cmd.get('yaw_deg') not in (None, ''):
+                text += f" 航向={float(cmd['yaw_deg']):+.1f}°"
+            return text
+        return "视觉矫正（未填目标坐标）"
     if name == 'comment':
         return f"// {cmd.get('text', '')}"
     if name == 'script':
@@ -429,9 +451,19 @@ def build_cmd(name: str, params_str: str) -> dict:
         return {'cmd': name, 'en': en}
     if name == 'delay':
         return {'cmd': name, 'ms': int(float(parts[0])) if parts else 0}
+    if name == 'init':
+        vals = [float(p) for p in parts] + [0.0, 0.0]
+        cmd = {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        if len(parts) > 2:
+            cmd['yaw_deg'] = float(parts[2])
+        return cmd
     if name == 'calibrate':
         vals = [float(p) for p in parts] + [0.0, 0.0]
-        return {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        cmd = {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        # 第三个参数是可选的 yaw：填了就随校准一起写进 odom，不填只修位置。
+        if len(parts) > 2:
+            cmd['yaw_deg'] = float(parts[2])
+        return cmd
 
     # ---- 复杂动作都用竖线分隔，避免参数里带逗号（比如脚本参数） ----
     if name in ('script', 'align', 'vision_pick'):
@@ -713,8 +745,6 @@ CAL_PARAMS = [
     ('converge_tol_yaw_deg', '验收容差 yaw °',           0.0,  5.0, 0.1, 0.8, False),
     ('converge_hold_frames', '连续收敛帧数',              1,    30,  1,   5, True),
     ('timeout_s',            '单次矫正超时 s',            5.0, 120.0, 1.0, 45.0, False),
-    ('align_offset_x_m',     '对准偏移 x m',            -0.2,  0.2, 0.001, 0.0, False),
-    ('align_offset_y_m',     '对准偏移 y m',            -0.2,  0.2, 0.001, 0.0, False),
     # 中间圆环要对到的画面像素；默认 = 检测器参考环心（不是画面中心）。
     ('target_x',             '目标像素 X（中环）',        0.0, 1280.0, 1.0, 633.5, False),
     ('target_y',             '目标像素 Y（中环）',        0.0, 720.0, 1.0, 321.59, False),
@@ -733,7 +763,7 @@ CAL_GROUPS = [
     ('收敛 / 超时', ('converge_tol_xy_mm', 'converge_tol_yaw_deg',
                      'converge_hold_frames', 'timeout_s')),
     ('目标像素（中间环心）', ('target_x', 'target_y')),
-    ('对准偏移 / 质量', ('align_offset_x_m', 'align_offset_y_m', 'require_quality')),
+    ('质量门控', ('require_quality',)),
 ]
 
 # 舵机角度（上位机直接下发 /cmd_servo）：(键名, 显示名, 最小, 最大, 步长, 默认值)
@@ -791,6 +821,27 @@ class GuiRosNode(Node):
         # 任务码（qr_scanner）：界面显示 + 预览占位符替换用
         self.create_subscription(String, '/task_code', self._cb_task_code, 10)
         self.create_subscription(String, '/task_code_decoded', self._cb_task_code_decoded, 10)
+
+        # ---------------- 视觉参数同步（PC 上位机远程调参） ----------------
+        # 滑杆改的是 vision/config/*.json；GUI 在 PC 上跑时本地文件 Pi 读不到，
+        # 所以同时把改动发给 vision_node，由它写回 Pi 自己的 vision/config/。
+        # config_state 是 TRANSIENT_LOCAL：后启动的 GUI 也能收到 Pi 当前的真实值。
+        self.pub_vision_config = self.create_publisher(
+            String, '/vision/config_set', 10)
+        self.vision_configs = {}    # 文件名 -> Pi 上的完整配置（App 消费后清空）
+        _cfg_qos = QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, '/vision/config_state',
+                                 self._cb_vision_config, _cfg_qos)
+
+        # ---------------- Pi 侧权威调参存档 ----------------
+        # f407_bridge 会把 /cmd_tune 落盘到 Pi 的 ~/.ros/tune_profile.json，并在这里
+        # 广播。TRANSIENT_LOCAL：后启动的上位机也能立刻拿到 Pi 上真正生效的值，
+        # 不会再拿本机（可能是默认或过期的）tune_profile.json 去覆盖 Pi。
+        self.tune_profile = None    # {参数编号: 数值}，App 消费后清空
+        self.create_subscription(String, '/tune_profile_state',
+                                 self._cb_tune_profile, _cfg_qos)
 
         self.odom = None            # (x, y, theta) 米/米/弧度
         self.odom_t = 0.0           # 最后一次收到 /odom 的时刻（monotonic 秒），用来判断断连
@@ -856,6 +907,23 @@ class GuiRosNode(Node):
         if len(msg.data) >= 2:
             self.tune_ack[int(round(msg.data[0]))] = float(msg.data[1])
 
+    def _cb_tune_profile(self, msg: String):
+        """f407_bridge 广播的 Pi 侧调参存档；App 在 _refresh 里消费。"""
+        try:
+            payload = json.loads(msg.data)
+        except Exception:  # noqa: BLE001
+            return
+        tune = payload.get('tune') if isinstance(payload, dict) else None
+        if not isinstance(tune, dict):
+            return
+        parsed = {}
+        for key, value in tune.items():
+            try:
+                parsed[int(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        self.tune_profile = parsed
+
     def _cb_odom_shift(self, msg: Pose2D):
         """里程计被视觉矫正重置（calibrate 指令生效）：记下坐标系平移量，由
         App 在刷新循环里同步"车起点"锚点。可能连续来多次，只保留最新一次。"""
@@ -870,6 +938,29 @@ class GuiRosNode(Node):
         except Exception:  # noqa: BLE001
             return
         self.task_code = data if isinstance(data, dict) else None
+
+    # ---------------- 视觉参数同步（PC 上位机远程调参） ----------------
+
+    def _cb_vision_config(self, msg: String):
+        """vision_node 广播的 Pi 端真实参数；App 在 _refresh 里消费。"""
+        try:
+            payload = json.loads(msg.data)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(payload, dict):
+            return
+        name = str(payload.get('file') or '')
+        data = payload.get('data')
+        if name and isinstance(data, dict):
+            self.vision_configs[name] = data
+
+    def push_vision_config(self, filename: str, patch: dict) -> bool:
+        """把拖过的视觉参数发给树莓派。返回 False = 没发现 vision_node。"""
+        if not patch:
+            return True
+        self.pub_vision_config.publish(String(data=json.dumps(
+            {'file': filename, 'patch': patch}, ensure_ascii=False)))
+        return self.pub_vision_config.get_subscription_count() > 0
 
     def send_sequence(self, commands: list) -> bool:
         """下发一段指令序列。返回 False = 等了几秒还是没发现 /motion_load 的订阅者。
@@ -1059,6 +1150,11 @@ class App:
         self._tune_pending = {}
         self._tune_after = None
         self._tune_was_online = False
+        # 这次会话里用户亲手拖过的键：Pi 存档同步时不覆盖它们（否则拖动瞬间
+        # 收到一条稍早的存档，滑杆会被拽回去）。
+        self._tune_dirty = set()
+        self._tune_from_pi = False      # 已经拿到 Pi 的权威存档
+        self._tune_online_since = None  # F407 本次上线的时刻（等存档用）
         self.tune_status = tk.StringVar(value='调参：等待 /f407_online…')
 
         # ---------- 视觉跟踪 PID（color_pick 速度环，存 vision/config/track_pid.json） ----------
@@ -2080,6 +2176,7 @@ class App:
         self.tune[key] = fv
         if getattr(self, '_tune_applying', False):
             return
+        self._tune_dirty.add(key)
         self._tune_pending[key] = fv
         if self._tune_after is None:
             self._tune_after = self.root.after(60, self._flush_tune)
@@ -2118,6 +2215,41 @@ class App:
         self.tune_status.set('已下发全部参数，等待 407 回显…')
         self._save_tune_profile()
 
+    def _apply_robot_tune_profile(self, data: dict):
+        """把 Pi 侧权威存档应用到界面。用户这次拖过的键以本地为准，不覆盖。"""
+        if not isinstance(data, dict):
+            return
+        id2key = {pid: key for key, pid in self._tune_ids.items()}
+        changed = 0
+        self._tune_applying = True
+        try:
+            for param_id, value in data.items():
+                key = id2key.get(int(param_id))
+                if key is None or key in self._tune_dirty:
+                    continue
+                try:
+                    fv = float(value)
+                except (TypeError, ValueError):
+                    continue
+                self.tune[key] = fv
+                changed += 1
+                entry = self._tune_scales.get(key)
+                if entry:
+                    scale, var, is_int = entry
+                    scale.set(fv)
+                    var.set(f'{fv:.0f}' if is_int else f'{fv:g}')
+        finally:
+            self._tune_applying = False
+        if data:
+            # 不管这次有没有覆盖（可能全被 dirty 挡住），都说明 Pi 有存档，
+            # 接下来不需要再拿本机的值去覆盖 Pi。
+            self._tune_from_pi = True
+        if changed:
+            # 本目录的 tune_profile.json 退化为本地缓存：跟着 Pi 的权威值更新，
+            # 万一以后只开 GUI（没跑 f407_bridge）也能沿用上一次的调参。
+            self._save_tune_profile()
+            self.tune_status.set(f'已同步树莓派存档的调参（{changed} 项）')
+
     def _restore_tune_defaults(self):
         self._tune_applying = True
         try:
@@ -2128,6 +2260,8 @@ class App:
                 var.set(f'{default:g}')
         finally:
             self._tune_applying = False
+        # 恢复默认是有意全量覆盖：标成全 dirty，之后收到的旧存档不能把它拽回去。
+        self._tune_dirty.update(self.tune)
         self._send_all_tune()
 
     def _update_tune_ack(self):
@@ -2192,16 +2326,22 @@ class App:
             data = {}
         if not self._track_dirty:
             return
-        data.update({key: self.track_tune[key]
-                     for key in self._track_dirty if key in self.track_tune})
+        patch = {key: self.track_tune[key]
+                 for key in self._track_dirty if key in self.track_tune}
         self._track_dirty.clear()
+        data.update(patch)
         try:
             os.makedirs(os.path.dirname(TRACK_PID_PATH), exist_ok=True)
             with open(TRACK_PID_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            self.track_status.set(
-                '已保存到 vision/config/track_pid.json'
-                '（track_debug 运行中 1 秒内生效，否则下次 color_pick 生效）')
+            if self.node.push_vision_config('track_pid.json', patch):
+                self.track_status.set(
+                    '已保存到 vision/config/track_pid.json，并已同步到树莓派'
+                    '（track_debug 运行中 1 秒内生效，否则下次 color_pick 生效）')
+            else:
+                self.track_status.set(
+                    '已保存到 vision/config/track_pid.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
         except Exception as e:  # noqa: BLE001
             self.track_status.set(f'保存失败：{e}')
 
@@ -2264,15 +2404,22 @@ class App:
             data = {}
         if not self._put_dirty:
             return
-        data.update({key: self.put_tune[key]
-                     for key in self._put_dirty if key in self.put_tune})
+        patch = {key: self.put_tune[key]
+                 for key in self._put_dirty if key in self.put_tune}
         self._put_dirty.clear()
+        data.update(patch)
         try:
             os.makedirs(os.path.dirname(PUT_PID_PATH), exist_ok=True)
             with open(PUT_PID_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            self.put_status.set(
-                '已保存到 vision/config/vision_put.json（下次 vision_put 生效）')
+            if self.node.push_vision_config('vision_put.json', patch):
+                self.put_status.set(
+                    '已保存到 vision/config/vision_put.json，并已同步到树莓派'
+                    '（下次 vision_put 生效）')
+            else:
+                self.put_status.set(
+                    '已保存到 vision/config/vision_put.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
         except Exception as e:  # noqa: BLE001
             self.put_status.set(f'保存失败：{e}')
 
@@ -2335,15 +2482,22 @@ class App:
             data = {}
         if not self._cal_dirty:
             return
-        data.update({key: self.cal_tune[key]
-                     for key in self._cal_dirty if key in self.cal_tune})
+        patch = {key: self.cal_tune[key]
+                 for key in self._cal_dirty if key in self.cal_tune}
         self._cal_dirty.clear()
+        data.update(patch)
         try:
             os.makedirs(os.path.dirname(CAL_PID_PATH), exist_ok=True)
             with open(CAL_PID_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            self.cal_status.set(
-                '已保存到 vision/config/calibrate.json（下次 calibrate 生效）')
+            if self.node.push_vision_config('calibrate.json', patch):
+                self.cal_status.set(
+                    '已保存到 vision/config/calibrate.json，并已同步到树莓派'
+                    '（下次 calibrate 生效）')
+            else:
+                self.cal_status.set(
+                    '已保存到 vision/config/calibrate.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
         except Exception as e:  # noqa: BLE001
             self.cal_status.set(f'保存失败：{e}')
 
@@ -2362,6 +2516,59 @@ class App:
         # 恢复默认是有意全量覆盖，标成全 dirty 再存。
         self._cal_dirty.update(self.cal_tune)
         self._save_cal_profile()
+
+    # ---------- 视觉参数同步（PC 上位机远程调参） ----------
+
+    # 文件名 -> (tune dict, scales dict, applying flag, dirty set, status var)
+    _VISION_CFG_TARGETS = {
+        'track_pid.json': ('track_tune', 'track_scales', '_track_applying',
+                           '_track_dirty', 'track_status'),
+        'vision_put.json': ('put_tune', 'put_scales', '_put_applying',
+                            '_put_dirty', 'put_status'),
+        'calibrate.json': ('cal_tune', 'cal_scales', '_cal_applying',
+                           '_cal_dirty', 'cal_status'),
+    }
+
+    def _apply_robot_vision_config(self, name, data):
+        """把 vision_node 回传的 Pi 端真实参数应用到界面。
+
+        只覆盖用户这次没有拖过的键：拖过的键以本地为准（补丁马上发给 Pi）。
+        """
+        target = self._VISION_CFG_TARGETS.get(name)
+        if not target or not isinstance(data, dict):
+            return
+        tune_attr, scales_attr, flag_attr, dirty_attr, status_attr = target
+        tune = getattr(self, tune_attr, None)
+        scales = getattr(self, scales_attr, {})
+        dirty = getattr(self, dirty_attr, set())
+        if not tune:
+            return
+        applying = getattr(self, flag_attr, False)
+        setattr(self, flag_attr, True)
+        changed = 0
+        try:
+            for key, value in data.items():
+                if key not in tune or key in dirty:
+                    continue
+                try:
+                    fv = float(value)
+                except (TypeError, ValueError):
+                    continue
+                tune[key] = fv
+                changed += 1
+                entry = scales.get(key)
+                if entry:
+                    scale, var, is_int = entry
+                    scale.set(fv)
+                    var.set(f'{fv:.0f}' if is_int else f'{fv:g}')
+        finally:
+            setattr(self, flag_attr, applying)
+        if changed:
+            status = getattr(self, status_attr, None)
+            if status is not None:
+                status.set(
+                    f'已同步树莓派正在用的 {name}（{changed} 项）；'
+                    '拖滑杆会直接写回树莓派')
 
     # ---------- 舵机角度（夹爪 / 载物盘） ----------
 
@@ -5030,12 +5237,35 @@ class App:
             self._apply_odom_shift(*shift)
         self._sample_wave()
         self._update_tune_ack()
+        # PC 上位机远程调参：消费 vision_node 广播的 Pi 端真实参数
+        cfgs = getattr(self.node, 'vision_configs', None)
+        if cfgs:
+            while True:
+                try:
+                    _name, _data = cfgs.popitem()
+                except KeyError:
+                    break
+                self._apply_robot_vision_config(_name, _data)
         if hasattr(self, 'gimbal_limit_vars'):
             self._sync_gimbal_limits()
-        # 407 刚上电 / 刚重连：把界面上的参数整套重发，避免 407 静默回默认值
+        # 调参：优先用 Pi 的权威存档（f407_bridge 每次上线会自动重放，界面同步成
+        # 同一份）。只有 Pi 迟迟没有存档（首次部署 / 还没存过）时，才把本机这套
+        # 值推上去，避免一台新 PC 拿默认值把 Pi 调好的参数覆盖掉。
+        prof = getattr(self.node, 'tune_profile', None)
+        if prof is not None:
+            self.node.tune_profile = None
+            self._apply_robot_tune_profile(prof)
         online = bool(self.node.online)
         if online and not self._tune_was_online:
+            self._tune_online_since = time.monotonic()
+        if not online:
+            self._tune_online_since = None
+        if (online and not self._tune_from_pi
+                and self._tune_online_since is not None
+                and time.monotonic() - self._tune_online_since > 2.5):
+            # 等 2.5s 还不见 Pi 存档：本机有就用本机的（顺带让 Pi 从此存一份）。
             self._send_all_tune()
+            self._tune_online_since = None
         self._tune_was_online = online
         if got or self._need_redraw:
             self._redraw()

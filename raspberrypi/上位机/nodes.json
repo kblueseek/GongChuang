@@ -3,37 +3,30 @@
     {
       "name": "1. START",
       "route": "START",
-      "actions": [
-        {
-          "cmd": "spin_scan",
-          "deg": 90.0,
-          "speed_dps": 45.0
-        }
-      ]
+      "actions": []
     },
     {
       "name": "2. 扫码区",
       "route": "扫码区",
-      "actions": [
-        {
-          "cmd": "color_pick",
-          "color": "open"
-        }
-      ]
+      "actions": []
     },
     {
       "name": "3. 原料区",
       "route": "原料区",
       "actions": [
         {
-          "cmd": "strafe",
-          "dist_m": 0.1
-        },
-        {
           "cmd": "gimbal",
           "yaw_deg": 0.0,
-          "lift_deg": 800.0,
+          "lift_deg": 713.0,
           "extend_deg": 200.0
+        },
+        {
+          "cmd": "strafe",
+          "dist_m": 0.08
+        },
+        {
+          "cmd": "gripper",
+          "deg": 120.0
         },
         {
           "cmd": "gripper",
@@ -58,8 +51,8 @@
         {
           "cmd": "place_tray",
           "yaw_deg": 722.0,
-          "lift_deg": 100.0,
-          "extend_deg": 318.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
           "retract_deg": 100.0,
           "lead_deg": 50.0
         },
@@ -73,12 +66,12 @@
         },
         {
           "cmd": "gimbal_lift",
-          "delta_deg": -100.0
+          "delta_deg": -190.0
         },
         {
           "cmd": "gimbal",
           "yaw_deg": 0.0,
-          "lift_deg": 800.0,
+          "lift_deg": 713.0,
           "extend_deg": 200.0
         },
         {
@@ -104,8 +97,8 @@
         {
           "cmd": "place_tray",
           "yaw_deg": 722.0,
-          "lift_deg": 100.0,
-          "extend_deg": 318.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
           "retract_deg": 100.0,
           "lead_deg": 50.0
         },
@@ -119,12 +112,12 @@
         },
         {
           "cmd": "gimbal_lift",
-          "delta_deg": -100.0
+          "delta_deg": -190.0
         },
         {
           "cmd": "gimbal",
           "yaw_deg": 0.0,
-          "lift_deg": 800.0,
+          "lift_deg": 713.0,
           "extend_deg": 200.0
         },
         {
@@ -150,8 +143,8 @@
         {
           "cmd": "place_tray",
           "yaw_deg": 722.0,
-          "lift_deg": 100.0,
-          "extend_deg": 318.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
           "retract_deg": 100.0,
           "lead_deg": 50.0
         },
@@ -165,12 +158,12 @@
         },
         {
           "cmd": "gimbal_lift",
-          "delta_deg": -100.0
+          "delta_deg": -190.0
         },
         {
           "cmd": "gimbal",
           "yaw_deg": 0.0,
-          "lift_deg": 800.0,
+          "lift_deg": 100.0,
           "extend_deg": 200.0
         },
         {
@@ -179,34 +172,1401 @@
         },
         {
           "cmd": "strafe",
-          "dist_m": -0.1
+          "dist_m": -0.07
         }
       ]
     },
     {
       "name": "4. 粗加工区",
       "route": "粗加工区",
-      "actions": []
+      "actions": [
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 70.0
+        },
+        {
+          "cmd": "calibrate",
+          "x_m": 1.037,
+          "y_m": 2.02,
+          "yaw_deg": 0.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 120.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 150.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 15.5,
+          "lift_deg": 1450.0,
+          "extend_deg": 600.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "//////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 110.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": -170.0,
+          "lift_deg": 1450.0,
+          "extend_deg": 1100.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "////////////////////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 178.0,
+          "lift_deg": 400.0,
+          "extend_deg": 600.0,
+          "retract_deg": 170.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 178.0,
+          "lift_deg": 1480.0,
+          "extend_deg": 1200.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 50.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 倒序抓回载物盘：环3->料位1 ===== 先撤销上一句停车，回到抓环3的位姿"
+        },
+        {
+          "cmd": "comment",
+          "text": "云台已在环位（远离载物盘），此时再转盘到料位1"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -800.0
+        },
+        {
+          "cmd": "comment",
+          "text": "带料按抓环3时的原路倒回载物盘位（先收ext再转yaw）"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 环2->料位2 ===== 先退回环2上方的位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 500.0,
+          "extend_deg": 1100.0,
+          "retract_deg": 200.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -800.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 环1->料位3 ===== 先退回环1上方的位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 500.0,
+          "extend_deg": 620.0,
+          "retract_deg": 200.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -400.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "全部取回，云台回到本序列起始位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        }
+      ]
     },
     {
       "name": "5. 暂存区",
       "route": "暂存区",
-      "actions": []
+      "actions": [
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 70.0
+        },
+        {
+          "cmd": "calibrate",
+          "x_m": 2.0,
+          "y_m": 1.0,
+          "yaw_deg": -90.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 120.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 150.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 15.5,
+          "lift_deg": 1450.0,
+          "extend_deg": 600.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "//////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 110.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": -170.0,
+          "lift_deg": 1450.0,
+          "extend_deg": 1100.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "////////////////////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 178.0,
+          "lift_deg": 400.0,
+          "extend_deg": 600.0,
+          "retract_deg": 170.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 178.0,
+          "lift_deg": 1480.0,
+          "extend_deg": 1200.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 50.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        }
+      ]
     },
     {
       "name": "6. 原料区",
       "route": "原料区",
-      "actions": []
+      "actions": [
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 0.0,
+          "lift_deg": 713.0,
+          "extend_deg": 200.0
+        },
+        {
+          "cmd": "strafe",
+          "dist_m": 0.1
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "color_pick",
+          "color": "1"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 169.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 350
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 722.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 100.0,
+          "lead_deg": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 100.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -190.0
+        },
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 0.0,
+          "lift_deg": 713.0,
+          "extend_deg": 200.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "color_pick",
+          "color": "2"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 169.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 350
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 722.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 100.0,
+          "lead_deg": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 100.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -190.0
+        },
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 0.0,
+          "lift_deg": 713.0,
+          "extend_deg": 200.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "color_pick",
+          "color": "4"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 169.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 350
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 722.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 100.0,
+          "lead_deg": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 100.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -190.0
+        },
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 0.0,
+          "lift_deg": 100.0,
+          "extend_deg": 200.0
+        },
+        {
+          "cmd": "color_pick",
+          "color": "close"
+        }
+      ]
     },
     {
       "name": "7. 粗加工区",
       "route": "粗加工区",
-      "actions": []
+      "actions": [
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 70.0
+        },
+        {
+          "cmd": "calibrate",
+          "x_m": 1.037,
+          "y_m": 2.02,
+          "yaw_deg": 0.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 120.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 150.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 15.5,
+          "lift_deg": 1450.0,
+          "extend_deg": 600.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "//////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 110.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": -170.0,
+          "lift_deg": 1450.0,
+          "extend_deg": 1100.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 70.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "////////////////////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 178.0,
+          "lift_deg": 400.0,
+          "extend_deg": 600.0,
+          "retract_deg": 170.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "vision_put",
+          "ring": 0,
+          "yaw_deg": 178.0,
+          "lift_deg": 1480.0,
+          "extend_deg": 1200.0,
+          "use_last": 1
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 50.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 倒序抓回载物盘：环3->料位1 ===== 先撤销上一句停车，回到抓环3的位姿"
+        },
+        {
+          "cmd": "comment",
+          "text": "云台已在环位（远离载物盘），此时再转盘到料位1"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -800.0
+        },
+        {
+          "cmd": "comment",
+          "text": "带料按抓环3时的原路倒回载物盘位（先收ext再转yaw）"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 环2->料位2 ===== 先退回环2上方的位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 500.0,
+          "extend_deg": 1100.0,
+          "retract_deg": 200.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -800.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "===== 环1->料位3 ===== 先退回环1上方的位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 500.0,
+          "extend_deg": 620.0,
+          "retract_deg": 200.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 1000.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -1000.0
+        },
+        {
+          "cmd": "gimbal_ext",
+          "delta_deg": -400.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 90.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 150.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -240.0
+        },
+        {
+          "cmd": "comment",
+          "text": "全部取回，云台回到本序列起始位姿"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        }
+      ]
     },
     {
       "name": "8. 暂存区",
       "route": "暂存区",
-      "actions": []
+      "actions": [
+        {
+          "cmd": "gimbal",
+          "yaw_deg": 8.0,
+          "lift_deg": 200.0,
+          "extend_deg": 400.0
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "3"
+        },
+        {
+          "cmd": "gripper",
+          "deg": 70.0
+        },
+        {
+          "cmd": "calibrate",
+          "x_m": 2.0,
+          "y_m": 1.0,
+          "yaw_deg": -90.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 120.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 15.5,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 150.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "double_put",
+          "yaw_deg": 15.5,
+          "lift_deg": 1450.0,
+          "extend_deg": 600.0,
+          "use_last": 1,
+          "offset_yaw_deg": 0.0,
+          "offset_lift_deg": 500.0,
+          "offset_extend_deg": 0.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -400.0
+        },
+        {
+          "cmd": "comment",
+          "text": "//////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "2"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": -162.0,
+          "lift_deg": 400.0,
+          "extend_deg": 400.0,
+          "retract_deg": 110.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "double_put",
+          "yaw_deg": -170.0,
+          "lift_deg": 1450.0,
+          "extend_deg": 1100.0,
+          "use_last": 1,
+          "offset_yaw_deg": 0.0,
+          "offset_lift_deg": 500.0,
+          "offset_extend_deg": 0.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -400.0
+        },
+        {
+          "cmd": "comment",
+          "text": "////////////////////////////////////"
+        },
+        {
+          "cmd": "tray_slot",
+          "number": "1"
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 718.0,
+          "lift_deg": 150.0,
+          "extend_deg": 380.0,
+          "retract_deg": 200.0,
+          "lead_s": 80.0
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": 230.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 168.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 300
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -230.0
+        },
+        {
+          "cmd": "place_tray",
+          "yaw_deg": 178.0,
+          "lift_deg": 400.0,
+          "extend_deg": 600.0,
+          "retract_deg": 170.0,
+          "lead_s": 50.0
+        },
+        {
+          "cmd": "double_put",
+          "yaw_deg": 178.0,
+          "lift_deg": 1480.0,
+          "extend_deg": 1200.0,
+          "use_last": 1,
+          "offset_yaw_deg": 0.0,
+          "offset_lift_deg": 500.0,
+          "offset_extend_deg": 0.0
+        },
+        {
+          "cmd": "gripper",
+          "deg": 100.0
+        },
+        {
+          "cmd": "delay",
+          "ms": 100
+        },
+        {
+          "cmd": "gimbal_lift",
+          "delta_deg": -400.0
+        }
+      ]
     },
     {
       "name": "9. START",

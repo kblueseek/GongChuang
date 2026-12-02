@@ -47,6 +47,8 @@ class Camera:
 
         self._lock = threading.Lock()
         self._closed = False
+        # 每读一帧就回调一次（推流用）。帧是同一个 ndarray，别在回调里原地画。
+        self.on_frame = None
 
     @property
     def closed(self) -> bool:
@@ -57,7 +59,16 @@ class Camera:
         with self._lock:
             if self._closed or self._cap is None:
                 return False, None
-            return self._cap.read()
+            ok, frame = self._cap.read()
+
+        # 回调放在锁外：推流可能要做缩放/拷贝，不能占着摄像头锁。
+        # 回调自己会判断有没有人看，没人看时开销是一次函数调用。
+        if ok and self.on_frame is not None:
+            try:
+                self.on_frame(frame)
+            except Exception:       # noqa: BLE001 - 推流失败不影响业务
+                pass
+        return ok, frame
 
     def grab(self):
         """只取帧不返回画面，用于空闲时排空缓冲。"""

@@ -68,4 +68,4 @@ class VisionPutBusiness(Business):
 
         detector = vpa.RingStationDetector(config)
         return vpa.run_align(ctx.camera, ctx.node, a, detector,
-                             stop=stop.is_set)
+                             stop=stop.is_set, preview=ctx.preview)

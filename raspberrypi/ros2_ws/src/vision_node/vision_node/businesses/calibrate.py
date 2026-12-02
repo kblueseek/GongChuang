@@ -6,6 +6,10 @@
   3. PID 把纠偏量变成速度，再换算成"领先当前位姿多少"的 /cmd_pose 小步；
   4. 连续若干帧进容差 → 发 /set_odom 重置里程计，返回 {'ok': True, ...}。
 
+x_m/y_m 的语义：**车体对准后应该处在的里程计坐标**（不是圆环自身的坐标，
+也不再叠加对准偏移）。yaw 可选：序列里写 yaw_deg / JSON 里填 align_yaw_deg
+就把航向一起锚定，不写则保持当前航向、只修位置。
+
 区别：摄像头和 ROS 节点由 vision_node 提供，本业务不开关摄像头、不创建节点。
 """
 
@@ -42,9 +46,6 @@ TUNE_HEAD_KP = 0x08
 # 默认值和 ring_fix_node.py 的 declare_parameter 一致。
 # 请求里的 args 可以逐项覆盖（不用改 launch）。
 DEFAULTS = {
-    # 对准后车体相对中间圆环的偏移（里程计系，米）
-    'align_offset_x_m': 0.0,
-    'align_offset_y_m': 0.0,
     # 中间圆环要对到的画面目标像素。None = 用 ring_station_detector.json 的
     # 参考环心（reference_centers_px[1]），不再固定是画面中心。
     'target_x': None,
@@ -139,8 +140,6 @@ class _Calibrator:
         p = params
         self.timeout = _f(p['timeout_s'], 45.0)
         self.require_quality = _b(p['require_quality'], False)
-        self.off_x = _f(p['align_offset_x_m'])
-        self.off_y = _f(p['align_offset_y_m'])
         raw_value = p.get('align_yaw_deg', '')
         raw = '' if raw_value is None else str(raw_value).strip()
         self.align_yaw = math.radians(_f(raw)) if raw else None
@@ -248,8 +247,11 @@ class _Calibrator:
             self._last_proc_ms = (t_after - t_det) * 1000.0
 
             # 调试预览：调 calibrate 时也能看到检测框/环数和稳定帧进度。
-            # 没有桌面环境时 ctx.headless 已经是 True，不会走到这里。
-            if not self.ctx.headless:
+            # 两种情况要画：本机有桌面（imshow），或者浏览器正连着推流。
+            # 没人看时连 vis 都不复制，省 CPU。
+            want_preview = (not self.ctx.headless) or (
+                self.ctx.preview is not None and self.ctx.preview.active())
+            if want_preview:
                 try:
                     from ring_station_classic import (
                         draw_ring_station_detection,
@@ -262,8 +264,11 @@ class _Calibrator:
                         f"stable={result.stable}  hold={self.hold_frames}/{self.hold_need}",
                         (16, 180), self._cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (0, 255, 255), 2, self._cv2.LINE_AA)
-                    self._cv2.imshow('calibrate', vis)
-                    self._cv2.waitKey(1)
+                    if self.ctx.preview is not None:
+                        self.ctx.preview(vis)
+                    if not self.ctx.headless:
+                        self._cv2.imshow('calibrate', vis)
+                        self._cv2.waitKey(1)
                 except Exception:  # noqa: BLE001 - 预览失败不影响对位
                     pass
 
@@ -514,20 +519,28 @@ class _Calibrator:
 
     def _converge(self) -> dict:
         odom, _t = self.ctx.node.get_odom()
-        rx, ry = self.ring_target
-        cx = rx + self.off_x
-        cy = ry + self.off_y
+        # ring_target 现在就是"车体对准后应该处在的里程计坐标"（不再是圆环
+        # 自身的坐标，也不再叠加对准偏移）。操作者填的就是车此刻的实际 odom。
+        cx, cy = self.ring_target
+        # yaw 可选：align_yaw 非 None（序列里写了 yaw_deg，或 calibrate.json 的
+        # align_yaw_deg 非空）就把航向一起锚定；否则沿用当前里程计航向，等价于
+        # "只修位置、不动航向"。
         if self.align_yaw is not None:
             cyaw = self.align_yaw
+            yaw_note = f'航向锚定 {math.degrees(cyaw):+.1f}°'
         elif odom is not None:
             cyaw = odom[2]
+            yaw_note = '航向保持不变'
         else:
+            # 收敛都要求有新鲜里程计，这里只是兜底，正常不会走到。
             cyaw = 0.0
+            yaw_note = '⚠ 没拿到里程计，航向按 0° 处理'
         self.ctx.node.publish_set_odom(cx, cy, cyaw)
         self.ctx.node.get_logger().info(
-            f'圆环对准：里程计重置到 ({cx:.3f}, {cy:.3f}) m '
-            f'yaw={math.degrees(cyaw):+.1f}°')
-        return {'ok': True, 'x_m': cx, 'y_m': cy, 'yaw_rad': cyaw}
+            f'圆环对准：里程计重置到 ({cx:.3f}, {cy:.3f}) m，'
+            f'yaw={math.degrees(cyaw):+.1f}°（{yaw_note}）')
+        return {'ok': True, 'x_m': cx, 'y_m': cy, 'yaw_rad': cyaw,
+                'yaw_anchored': self.align_yaw is not None}
 
 
 @register
@@ -545,7 +558,7 @@ class CalibrateBusiness(Business):
             ry = float(args['y_m'])
         except (KeyError, TypeError, ValueError):
             return {'ok': False,
-                    'reason': 'calibrate 需要 x_m / y_m（中间圆环的里程计坐标）'}
+                    'reason': 'calibrate 需要 x_m / y_m（车体对准后应处的里程计坐标）'}
 
         # calibrate 需要"三环共线"：用队友的 ring_station_classic（旧版 800 行），
         # 默认配 ring_station_legacy.json（Y 的宽松参数，允许物料遮挡）。

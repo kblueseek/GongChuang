@@ -112,13 +112,21 @@ vision_node:
     device: '/dev/video0'
     width: 1280
     height: 720
-    fps: 30.0
+    # DECXIN 这颗 MJPG 1280x720 只支持 60fps；写 30 会触发 UVC probe -71 并导致 USB 复位
+    fps: 60.0
     # 摄像头安装旋转角：倒装 180、正装 0、侧装 90/270
     cam_rotation: 0
     # 比赛时 true：不弹预览窗口（省 CPU，SSH 也没有 DISPLAY）
     headless: false
     # 空闲时排空摄像头缓冲的频率（Hz）
     idle_grab_hz: 10.0
+    # 浏览器看画面（MJPEG）：http://<Pi 的 IP>:8081/
+    # 没有浏览器连接时不编码、不拷贝，跑图时可以关着标签页省资源。
+    # stream_port 设 0 = 彻底关闭推流服务。
+    stream_port: 8081
+    stream_fps: 20.0
+    stream_quality: 60
+    stream_width: 960
     # calibrate 业务的对位 PID / 偏移在 vision_node/businesses/calibrate.py 的 DEFAULTS，
     # 或在动作序列的 calibrate args 里逐项覆盖。
 
@@ -149,6 +157,9 @@ f407_bridge:
     wire_device: '/dev/ttyAMA0'
     wire_baudrate: 115200
     downlink: 'wire'
+    # 在线调参（PID/限速）存档。F407 自己掉电不保存，本节点把上位机下发的
+    # /cmd_tune 落盘到这份文件，F407 每次上线自动整份重放。删掉即回固件默认值。
+    tune_file: '~/.ros/tune_profile.json'
 
 joy_control:
   ros__parameters:

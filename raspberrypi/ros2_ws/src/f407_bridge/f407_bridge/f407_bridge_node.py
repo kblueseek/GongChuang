@@ -23,19 +23,25 @@
   lora_device    LoRa 串口设备，默认 /dev/ttyAMA2（Pi5 加 dtoverlay=uart2-pi5 后）
   lora_baudrate  LoRa 串口波特率，默认 115200（必须和模组、F407 一致）
   frame_id       里程计坐标系名，默认 odom
+  tune_file      在线调参存档，默认 ~/.ros/tune_profile.json
+                 （收到 /cmd_tune 即落盘，F407 上线自动重放；F407 自己掉电不保存）
 
 改方式举例：
   ros2 run f407_bridge f407_bridge_node --ros-args -p uplink:=rfcomm -p downlink:=wire
 """
 
+import json
 import math   # 用于算四元数（姿态的一种数学表示）
+import os
+import time
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import Quaternion, Twist   # Quaternion=四元数, Twist=速度
 from car_interfaces.msg import Pose2D             # 自定义平面位姿(x,y,theta)
 from nav_msgs.msg import Odometry                 # 里程计消息
-from std_msgs.msg import Bool, Float32MultiArray, Int32, Int32MultiArray
+from std_msgs.msg import Bool, Float32MultiArray, Int32, Int32MultiArray, String
 
 # 从本包内导入协议模块（以本包这份为准；comm/pi_comm.py 是旧脚本用的历史副本）
 from f407_bridge.pi_comm import (
@@ -58,6 +64,18 @@ from f407_bridge.pi_comm import (
 # 1.5s 足够宽容：正常应该每 20ms 就有一帧）
 F407_OFFLINE_TIMEOUT_S = 1.5
 
+# 在线调参编号 -> 可读名字。只用于把存档写得能看懂、日志里好认；
+# 数值范围和 F407 固件的 PI_TUNE_*、上位机 TUNE_PARAMS 一一对应。
+TUNE_NAMES = {
+    0x01: 'max_vx', 0x02: 'max_vy', 0x03: 'max_wz', 0x04: 'max_rpm',
+    0x05: 'pos_kp', 0x06: 'pos_ki', 0x07: 'pos_kd',
+    0x08: 'head_kp', 0x09: 'head_ki', 0x0A: 'head_kd',
+    0x0B: 'gim_yaw_kp', 0x0C: 'gim_yaw_ki', 0x0D: 'gim_yaw_kd',
+    0x0E: 'gim_lift_kp', 0x0F: 'gim_lift_ki', 0x10: 'gim_lift_kd',
+    0x11: 'gim_ext_kp', 0x12: 'gim_ext_ki', 0x13: 'gim_ext_kd',
+    0x14: 'gim_yaw_speed', 0x15: 'gim_lift_speed', 0x16: 'gim_ext_speed',
+}
+
 
 class F407BridgeNode(Node):
     def __init__(self):
@@ -76,6 +94,9 @@ class F407BridgeNode(Node):
         self.declare_parameter('lora_device', '/dev/ttyAMA2')
         self.declare_parameter('lora_baudrate', 115200)
         self.declare_parameter('frame_id', 'odom')
+        # 在线调参的持久化存档（F407 自己掉电不保存 PID/限速，重启会回固件默认值）。
+        # 本节点收到 /cmd_tune 就写这里，F407 重新上线时自动整份重放。
+        self.declare_parameter('tune_file', '~/.ros/tune_profile.json')
 
         # ================= 建链路 =================
         self._up, self._down = self._make_links()
@@ -113,6 +134,18 @@ class F407BridgeNode(Node):
         self._pub_tune = self.create_publisher(Float32MultiArray, '/tune_state', 10)  # [id, 生效值]
         self._pub_online = self.create_publisher(Bool, '/f407_online', 10)      # F407 是否有回传
         self._pub_ble = self.create_publisher(Bool, '/ble_connected', 10)       # 上行链路是否连着（有线=串口已打开，蓝牙=BLE 已连）
+        # Pi 侧权威调参存档：{参数编号: 数值}。TRANSIENT_LOCAL 让后启动的
+        # 上位机也能立刻拿到 Pi 上真正在用的值，不必依赖它本机的旧文件。
+        self._pub_tune_profile = self.create_publisher(
+            String, '/tune_profile_state',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+        # ================= 调参存档（持久化 + 自动重放） =================
+        self._tune_file = os.path.expanduser(str(self.get_parameter('tune_file').value))
+        self._tune_profile = self._load_tune_profile()   # {参数编号: 数值}
+        self._tune_dirty = False                          # 有改动待写盘
+        self._tune_replayed = False                       # 本次上线是否已经重放过
 
         # ================= 定时器 =================
         # 心跳 5Hz：F407 侧 500ms 收不到任何指令就会自主失能，必须比它快。
@@ -124,6 +157,9 @@ class F407BridgeNode(Node):
         self._poll_timer = self.create_timer(0.01, self._on_poll)
         # 链路状态 2Hz：发布"F407 是否在线 / 上行链路是否连着"，给状态屏和别的节点用。
         self._link_timer = self.create_timer(0.5, self._on_link_status)
+        # 调参存档 1Hz 落盘：滑杆拖动会高频发 /cmd_tune，逐帧写盘太伤 SD 卡，
+        # 攒到 1 秒写一次；写盘后顺手广播最新存档给上位机。
+        self._tune_flush_timer = self.create_timer(1.0, self._on_tune_flush)
 
         self._last_rx_s = 0.0          # 最近一次收到 F407 回传的时间
         self._last_online = None       # 上一次发布的在线状态（避免重复打印日志）
@@ -133,7 +169,11 @@ class F407BridgeNode(Node):
         # "未使能"——表现正是"蓝牙连着，但摇杆怎么推车都不动"。
         self._enable_state = False
 
-        self.get_logger().info(f'桥接节点就绪：上行={type(self._up).__name__}，下行={self._down.device}')
+        # 存档发布要等 QoS 建好；这里再广播一次，让早连上的上位机也能拿到。
+        self._publish_tune_profile()
+        self.get_logger().info(
+            f'桥接节点就绪：上行={type(self._up).__name__}，下行={self._down.device}；'
+            f'调参存档 {len(self._tune_profile)} 项（{self._tune_file}）')
 
     # ================= 链路创建 =================
 
@@ -271,10 +311,88 @@ class F407BridgeNode(Node):
             self._up.send_gimbal_zero(mask)
 
     def _cb_cmd_tune(self, msg: Float32MultiArray):
-        """收到 /cmd_tune：msg.data = [参数编号, 数值]，转成 PI_CMD_TUNE 发给 407。"""
+        """收到 /cmd_tune：msg.data = [参数编号, 数值]，转成 PI_CMD_TUNE 发给 407。
+
+        同时更新 Pi 侧存档：这是"调好的参数要留在 Pi 上"的唯一入口。上位机
+        在 PC 上跑时只改它本机文件，靠这里把值落到 Pi；F407 重启后由
+        _replay_tune() 整份补发，不用再开上位机。
+        """
         if len(msg.data) >= 2:
             param_id = int(round(msg.data[0]))
-            self._up.send_tune(param_id, float(msg.data[1]))
+            value = float(msg.data[1])
+            self._up.send_tune(param_id, value)
+            if param_id in TUNE_NAMES and math.isfinite(value):
+                if self._tune_profile.get(param_id) != value:
+                    self._tune_profile[param_id] = value
+                    self._tune_dirty = True
+
+    # ---------------- 调参存档（Pi 侧持久化） ----------------
+
+    def _load_tune_profile(self) -> dict:
+        """载入 ~/.ros/tune_profile.json；没有/坏了就返回空表（用固件默认值）。"""
+        try:
+            with open(self._tune_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except Exception as error:  # noqa: BLE001
+            self.get_logger().warning(f'调参存档读取失败（忽略）：{error}')
+            return {}
+        profile = {}
+        for key, value in dict(raw.get('tune', {})).items():
+            try:
+                param_id = int(key)
+                fv = float(value)
+            except (TypeError, ValueError):
+                continue
+            if param_id in TUNE_NAMES and math.isfinite(fv):
+                profile[param_id] = fv
+        if profile:
+            self.get_logger().info(
+                '载入调参存档：' + ', '.join(
+                    f'{TUNE_NAMES[i]}={v:g}' for i, v in sorted(profile.items())))
+        return profile
+
+    def _save_tune_profile(self):
+        """把存档写盘。names 只是给人看，程序只认数字 id。"""
+        data = {
+            'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'tune': {str(i): v for i, v in sorted(self._tune_profile.items())},
+            'names': {str(i): TUNE_NAMES.get(i, '') for i in sorted(self._tune_profile)},
+        }
+        try:
+            folder = os.path.dirname(self._tune_file)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            with open(self._tune_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as error:  # noqa: BLE001
+            self.get_logger().error(f'调参存档保存失败：{error}')
+
+    def _publish_tune_profile(self):
+        """广播 Pi 侧权威存档（TRANSIENT_LOCAL），上位机启动时据此对齐界面。"""
+        self._pub_tune_profile.publish(String(data=json.dumps(
+            {'tune': {str(i): v for i, v in sorted(self._tune_profile.items())}},
+            ensure_ascii=False)))
+
+    def _on_tune_flush(self):
+        """1Hz：把攒下的调参改动写盘并广播。"""
+        if not self._tune_dirty:
+            return
+        self._tune_dirty = False
+        self._save_tune_profile()
+        self._publish_tune_profile()
+
+    def _replay_tune(self):
+        """F407 刚上线：把存档整份重发，覆盖它上电后的固件默认值。"""
+        if not self._tune_profile:
+            return
+        for param_id, value in sorted(self._tune_profile.items()):
+            self._up.send_tune(param_id, value)
+        self.get_logger().info(
+            f'F407 上线，已重放 {len(self._tune_profile)} 项调参存档：'
+            + ', '.join(f'{TUNE_NAMES[i]}={v:g}'
+                        for i, v in sorted(self._tune_profile.items())))
 
     # ---------------- 里程计修正（/set_odom） ----------------
 
@@ -354,6 +472,16 @@ class F407BridgeNode(Node):
 
         self._pub_online.publish(Bool(data=online))
         self._pub_ble.publish(Bool(data=ble))
+
+        # F407 上线（且上行能发）就把 Pi 侧存档整份重发，覆盖它上电后的默认值。
+        # 有线模式下行通了基本就能发；BLE 上行要等 GATT 连上。用 flag 保证
+        # 每次掉线→恢复只重放一次，不会每 0.5s 刷一遍。
+        if online and ble:
+            if not self._tune_replayed:
+                self._tune_replayed = True
+                self._replay_tune()
+        else:
+            self._tune_replayed = False
 
         if online != self._last_online:
             self._last_online = online

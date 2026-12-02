@@ -36,9 +36,8 @@ setup_dds_peer() {
 </profiles>
 EOF
 
-    # 新版本 ROS2 认 FASTDDS_，旧版本认 FASTRTPS_，两个都设上最省心
-    # （只设旧的那个，新版会打一堆 deprecated 警告）。
+    # 只用新名字 FASTDDS_。旧名字 FASTRTPS_ 在 Lyrical 上虽然还能生效，
+    # 但每次启动都会打一条 deprecated 警告（见 2026-11-27 的终端输出）。
     export FASTDDS_DEFAULT_PROFILES_FILE="$xml"
-    export FASTRTPS_DEFAULT_PROFILES_FILE="$xml"
     echo "[i] 已启用单播发现，对端 = ${peer_ip}"
 }

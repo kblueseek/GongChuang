@@ -84,7 +84,8 @@ class _ColorPickBase(Business):
 
         return gtp.track_color(
             ctx.camera, ctx.node, a, color_doc, frame_ctx, color,
-            debug=self.debug, should_stop=stop.is_set)
+            debug=self.debug, should_stop=stop.is_set,
+            preview=ctx.preview)
 
 
 @register

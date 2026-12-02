@@ -515,7 +515,7 @@ def build_args(argv=None):
     return _apply_config(args, provided)
 
 
-def run_align(camera, node, args, detector, stop=None) -> dict:
+def run_align(camera, node, args, detector, stop=None, preview=None) -> dict:
     """对环主循环：摄像头和节点都由调用方提供（vision_node 共用）。
 
     stop 是 threading.Event.is_set 之类的无参可调用对象；返回 True 时
@@ -981,12 +981,17 @@ def run_align(camera, node, args, detector, stop=None) -> dict:
                 # 这里主动发 0 能让它停得更干脆，也不会带着残余速度漂。
                 node.send_gimbal_vel(yaw_vel, 0.0, ext_vel)
 
-            if not args.headless:
+            # 有浏览器在看推流时也要画框；没桌面、没人看时连画都不画。
+            want_preview = preview is not None and preview.active()
+            if not args.headless or want_preview:
                 _draw_overlay(frame, det, centers, index, locked_ref, status)
-                cv2.imshow('vision_put_align', frame)
-                if cv2.waitKey(1) & 0xFF in (27, ord('q')):
-                    result = {'ok': False, 'reason': 'user quit'}
-                    break
+                if want_preview:
+                    preview(frame)
+                if not args.headless:
+                    cv2.imshow('vision_put_align', frame)
+                    if cv2.waitKey(1) & 0xFF in (27, ord('q')):
+                        result = {'ok': False, 'reason': 'user quit'}
+                        break
             if args.save_frame and not saved_frame:
                 vis = frame.copy()
                 if args.headless:

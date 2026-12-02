@@ -413,7 +413,8 @@ def _prepare_frame_ctx(args) -> dict:
 
 
 def track_color(camera, node, args, color_doc, ctx, color,
-                debug: bool = False, should_stop=None) -> dict:
+                debug: bool = False, should_stop=None,
+                preview=None) -> dict:
     """跟随一种颜色直到对中，返回结果 dict（就是原来 main 里的那套循环）。
 
     每次调用都用全新的 PID / 静止判定状态，所以常驻模式里连续 pick 多种颜色
@@ -633,7 +634,9 @@ def track_color(camera, node, args, color_doc, ctx, color,
                       f'max={args.max_yaw_deg_s:.0f}/{args.max_extend_deg_s:.0f}',
                       flush=True)
 
-            if not args.headless:
+            # 有浏览器在看推流时也要画框；没桌面、没人看时连画都不画。
+            want_preview = preview is not None and preview.active()
+            if want_preview or not args.headless:
                 cv2.drawMarker(frame, (int(cx_target), int(cy_target)),
                                (255, 255, 255), cv2.MARKER_CROSS, 30, 1)
                 cv2.line(frame, (0, roi_y), (frame_w, roi_y), (120, 120, 255), 1)
@@ -651,10 +654,13 @@ def track_color(camera, node, args, color_doc, ctx, color,
                                 f'ext={node._gimbal[2]:+.1f}',
                                 (16, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
                                 (220, 220, 220), 1, cv2.LINE_AA)
-                cv2.imshow('gimbal_track_pick', frame)
-                if cv2.waitKey(1) & 0xFF in (27, ord('q')):
-                    result = {'ok': False, 'reason': 'user quit'}
-                    break
+                if want_preview:
+                    preview(frame)
+                if not args.headless:
+                    cv2.imshow('gimbal_track_pick', frame)
+                    if cv2.waitKey(1) & 0xFF in (27, ord('q')):
+                        result = {'ok': False, 'reason': 'user quit'}
+                        break
     finally:
         # 收工/异常退出：发一帧零速，云台立刻停住，别带着最后一拍速度漂。
         node.send_gimbal_vel(0.0, 0.0, 0.0)
