@@ -1,5 +1,7 @@
 # STM32F103C8T6 移植与 STM32CubeMX 配置指南
 
+> 历史 F103/C8T6 工程参考，不适用于新车 UniversalCar（F407 + OPS + 达妙 yaw）。新车请用 CubeMX配置指南.md。
+
 > 适用工程：`UniversalCar`（原主控 STM32F407VET6）
 >
 > 目标芯片：**STM32F103C8T6**（LQFP48，64 KB Flash / 20 KB SRAM，Cortex-M3，72 MHz，无 FPU）
@@ -69,7 +71,7 @@ C8T6 只有 **USART1/2/3 三个串口**，没有 USART6、UART4、UART5；也没
 
 ### 0.2 不能直接把 F407 的 `.ioc` 改成 F103
 
-CubeMX 不支持跨芯片系列直接改型号。现有 [UniversalCar.ioc](../UniversalCar.ioc) 是 `STM32F407VETx` + `FW_F4 V1.28.3`，只能作为“参数对照表”使用。正确做法是：
+CubeMX 不支持跨芯片系列直接改型号。现有 [UniversalCar.ioc](../Universalcar_103/Universalcar_103.ioc) 是 `STM32F407VETx` + `FW_F4 V1.28.3`，只能作为“参数对照表”使用。正确做法是：
 
 1. 新建一个 F1 工程（建议目录 `UniversalCar_F103/`，不要覆盖原工程）；
 2. 按本文第 3～6 节配置；
@@ -433,7 +435,7 @@ HAL_UART_Receive_IT(&huart3, &uart3_rx_byte, 1);
 
 对应的 DMA 中断优先级设为 **5**。
 
-> 如果完全不用 DMA，CubeMX 不会生成 `Core/Src/dma.c` 和 `Core/Inc/dma.h`，而现有 [header.h](../Core/Inc/header.h) 里有 `#include "dma.h"`，会编译失败。两种处理方式：
+> 如果完全不用 DMA，CubeMX 不会生成 `Core/Src/dma.c` 和 `Core/Inc/dma.h`，而现有 [header.h](../Universalcar_103/Core/Inc/header.h) 里有 `#include "dma.h"`，会编译失败。两种处理方式：
 > 1. 保留至少一个 DMA 请求（例如 USART1_TX），让 CubeMX 生成 `dma.c/h`；
 > 2. 或从 `header.h` 删除 `#include "dma.h"`，并从 `main.c` 删除 `MX_DMA_Init()`。
 
@@ -1501,7 +1503,7 @@ osThreadDef(debugTask,   DebugTask,   osPriorityLow,         0, 128);
 
 - STM32F103x8/xB 数据手册（DS5319）：C8T6 无 TIM6/TIM7、无 DAC，3 个 USART，CAN1 支持 PB8/PB9 重映射。
 - STM32F1 HAL 驱动：`stm32f1xx_hal_can.c`、`stm32f1xx_hal_uart.c`、`stm32f1xx_hal_tim.c`。
-- 原工程配置：[UniversalCar.ioc](../UniversalCar.ioc)、[Core/Inc/FreeRTOSConfig.h](../Core/Inc/FreeRTOSConfig.h)、[Core/Src/freertos.c](../Core/Src/freertos.c)。
+- 原工程配置：[UniversalCar.ioc](../Universalcar_103/Universalcar_103.ioc)、[Core/Inc/FreeRTOSConfig.h](../Universalcar_103/Core/Inc/FreeRTOSConfig.h)、[Core/Src/freertos.c](../Universalcar_103/Core/Src/freertos.c)。
 - ZDT Y42 Emm 固件手册：CAN 扩展帧 ID = `(地址 << 8) | 包序号`；串口帧 = `地址 + 功能码 + 数据 + 0x6B`。
 
 ---

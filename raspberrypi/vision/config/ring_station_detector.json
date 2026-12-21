@@ -10,7 +10,7 @@
     "canny_low": 60,
     "canny_high": 160,
     "min_contour_points": 20,
-    "min_minor_axis_px": 12.0,
+    "min_minor_axis_px": 18.0,
     "max_major_axis_px": 700.0,
     "min_ellipse_aspect": 0.25,
     "max_edge_saturation": 90.0,
@@ -35,7 +35,7 @@
       [-0.0144684, 0.6417575]
     ],
     "minimum_confidence": 0.9,
-    "stable_frame_count": 3,
+    "stable_frame_count": 5,
     "maximum_center_jitter_px": 1.5,
     "maximum_affine_residual": 0.35,
     "perspective_ratio_range": [0.85, 1.15]

@@ -9,14 +9,14 @@
 
 /* ==================== 电机（ZDT Y42 闭环步进，CAN，Emm 固件） ==================== */
 
-/* CAN 地址：1-4 底盘麦轮，5-7 云台三轴 */
+/* ZDT 扩展帧地址：1-4 底盘麦轮，6/7 升降/伸缩；5 仅用于旧 ZDT yaw */
 enum
 {
     ZDT_MOTOR_FL = 1,   /* 底盘 前左 */
     ZDT_MOTOR_FR = 2,   /* 底盘 前右 */
     ZDT_MOTOR_RL = 3,   /* 底盘 后左 */
     ZDT_MOTOR_RR = 4,   /* 底盘 后右 */
-    ZDT_MOTOR_YAW = 5,  /* 云台 Yaw 旋转轴 */
+    ZDT_MOTOR_YAW = 5,  /* 云台旧 ZDT Yaw 旋转轴（达妙启用时不注册） */
     ZDT_MOTOR_LIFT = 6, /* 云台 Z 升降轴 */
     ZDT_MOTOR_EXTEND = 7, /* 云台 X 伸缩轴 */
 };
@@ -131,7 +131,7 @@ enum
       然后整车上电，让云台任务重新锁存软件 0 点。 */
 #define GIMBAL_YAW_USE_DM        1
 
-#define DM_YAW_CAN_ID            5      /* 控制帧 ID = 电机 ID（MIT 模式） */
+#define DM_YAW_CAN_ID            1     /* 控制帧 ID = 电机 ID（MIT 模式） */
 #define DM_YAW_MASTER_ID         0      /* 回传帧 ID（电机里配的 Master ID） */
 
 /* MIT 参数。云台位置环在 F407 软件里做（输出 °/s），所以这里用"速度源"用法：
@@ -179,7 +179,7 @@ enum
 #define GIMBAL_YAW_MIN      -182.0f
 #if GIMBAL_YAW_USE_DM
 /* 达妙 MIT 位置映射只有 ±12.5 rad = ±716°，超过就被限幅、反馈也会翻转，
-   所以兜底限位跟着收到 700°。正常情况下限位由树莓派示教下发，这里只是兜底。 */
+   所以兜底限位保守设为 700°。正常情况下限位由树莓派示教下发，这里只是兜底。 */
 #define GIMBAL_YAW_MAX      700.0f
 #else
 #define GIMBAL_YAW_MAX      800.0f
@@ -253,7 +253,7 @@ enum
 /* ==================== 陀螺仪选型（USART3，两种模组都用 115200） ====================
    1 = MSPM0G3507 + XV7011 单轴(Z)模组（新；上电自动把输出率提到 200Hz）
    0 = JY901S 九轴（旧；输出率取决于模块自身配置，默认 ~10Hz）
-   接线不同：M0 模组 TX→PA10 即可；切回 JY901S 时模块需已用维特工具改成 115200。
+   接线：M0 模组 TX→PB11(USART3_RX)，RX→PB10(USART3_TX)；切回 JY901S 时模块需已用维特工具改成 115200。
    切换只改这一个宏，重新编译烧录。 */
 
 #define IMU_USE_MSPM0       1

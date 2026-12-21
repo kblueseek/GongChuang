@@ -98,7 +98,7 @@ uint8_t Ops_GetPosition(float *x_m, float *y_m);
 /// @brief 是否在线（仅看链路，不代表位置可用）
 uint8_t Ops_IsOnline(void);
 
-/// @brief 发一条 V2 配置命令，返回 0 = 命令号不合法
+/// @brief 发一条 V2 配置命令，返回 0 = 命令号不合法或 UART 发送失败（不代表设备 ACK）
 uint8_t Ops_SendConfig(uint8_t cmd, uint32_t value);
 
 #endif

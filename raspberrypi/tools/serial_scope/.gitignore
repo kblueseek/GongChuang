@@ -1,0 +1,6 @@
+# 依赖和运行时生成的东西，不进 git
+.venv/
+vendor/
+__pycache__/
+*.pyc
+channels.json

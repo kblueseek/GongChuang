@@ -157,7 +157,7 @@ static uint8_t Ops_ParseFrame(const uint8_t *frame, uint16_t length)
 
     if ((type == OPS_TYPE_ODOMETRY) && (payloadLen == OPS_ODOM_PAYLOAD))
         Ops_ParseOdometry(frame);
-    else if (type == OPS_TYPE_ACK)
+    else if ((type == OPS_TYPE_ACK) && (payloadLen >= 8u))
         Ops_ParseAck(frame);
 
     return 1u;
@@ -262,8 +262,7 @@ uint8_t Ops_SendConfig(uint8_t cmd, uint32_t value)
     frame[14] = OPS_FRAME_TAIL;
 
     /* 15B @921600 ≈ 180µs。只在初始化阶段发，用阻塞发送最简单可靠。 */
-    HAL_UART_Transmit(&huart4, frame, OPS_CMD_FRAME_LEN, 20);
-    return 1u;
+    return (uint8_t)(HAL_UART_Transmit(&huart4, frame, OPS_CMD_FRAME_LEN, 20) == HAL_OK);
 }
 
 static void Ops_DmaInit(void)
@@ -300,7 +299,7 @@ void Ops_Init(void)
     s_RxArmed = 0u;
     s_BootTick = HAL_GetTick();
 
-    /* CubeMX 里 UART4 是按 LoRa 115200 生成的，这里改成 OPS 的 921600。
+    /* UART4 的 .ioc 与初始化代码已同步为 OPS 921600，这里再次应用参数。
        APB1=42MHz、16 倍过采样时 921600 的分频误差约 1%，用 8 倍过采样可以
        压到 0.2%，所以 OverSampling 一起改。MspInit（GPIO/时钟/NVIC）已经
        由 MX_UART4_Init 做过，这里只改参数，不会重复初始化引脚。 */
@@ -442,7 +441,8 @@ void Ops_Poll(uint32_t now)
        ⚠ 必须等上电配置跑完（POS_CLEAR 已发）再锁：POS_CLEAR 有可能把
        yaw 一起清零（手册没写死），在那之前锁的偏移量会整体差一个角度。
        IMU 还没出数据时也先不锁，下一拍再试。 */
-    if (!s_OffsetLatched && Ops.CfgDone && (Imu.LastOnlineTick != 0u)) {
+    if (!s_OffsetLatched && Ops.CfgDone && (Imu.LastOnlineTick != 0u) &&
+        (uint32_t)(now - Imu.LastOnlineTick) < JY901S_OFFLINE_MS) {
         Ops.YawOffsetDeg = Imu.Yaw - OPS_YAW_SIGN * Ops.RawYaw_deg;
         s_OffsetLatched = 1u;
     }

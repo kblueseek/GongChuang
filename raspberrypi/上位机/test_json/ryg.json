@@ -1,4 +1,5 @@
-
+{
+  "nodes": [
     {
       "name": "2. 扫码区",
       "route": "扫码区",
@@ -161,3 +162,7 @@
           "cmd": "color_pick",
           "color": "close"
         }
+      ]
+    }
+  ]
+}

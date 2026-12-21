@@ -1,0 +1,1 @@
+ssh kbluepi-ts 'pkill -f "^/home/kbluepi/\.vscode-server"'

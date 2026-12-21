@@ -53,3 +53,6 @@ desktop.ini
 credentials.json
 secrets.h
 .env
+# 校园网登录脚本含明文账号密码，放仓库外，这里再拦一道
+campus_login.sh
+*_login.sh

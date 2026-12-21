@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 串口示波器的桌面图标：深色底 + 网格 + 两条波形 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2634"/>
+      <stop offset="1" stop-color="#0d131a"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="48" ry="48" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" ry="48" fill="none" stroke="#2c3a4a" stroke-width="3"/>
+
+  <!-- 网格 -->
+  <g stroke="#243141" stroke-width="2">
+    <line x1="40" y1="72"  x2="216" y2="72"/>
+    <line x1="40" y1="104" x2="216" y2="104"/>
+    <line x1="40" y1="136" x2="216" y2="136"/>
+    <line x1="40" y1="168" x2="216" y2="168"/>
+    <line x1="72"  y1="56" x2="72"  y2="200"/>
+    <line x1="112" y1="56" x2="112" y2="200"/>
+    <line x1="152" y1="56" x2="152" y2="200"/>
+    <line x1="192" y1="56" x2="192" y2="200"/>
+  </g>
+
+  <!-- 副波形（橙色，细） -->
+  <path d="M36 150 C 56 150, 58 108, 78 108 S 100 150, 120 150 S 142 108, 162 108 S 184 150, 204 150"
+        fill="none" stroke="#FFB74D" stroke-width="7" stroke-linecap="round" opacity="0.85"/>
+
+  <!-- 主波形（青色，粗） -->
+  <path d="M36 176 C 58 176, 58 96, 80 96 S 102 176, 124 176 S 146 96, 168 96 S 190 176, 212 176"
+        fill="none" stroke="#4FC3F7" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 光标点 -->
+  <circle cx="124" cy="176" r="8" fill="#0d131a" stroke="#4FC3F7" stroke-width="5"/>
+</svg>

@@ -49,13 +49,13 @@ void MX_UART4_Init(void)
 
   /* USER CODE END UART4_Init 1 */
   huart4.Instance = UART4;
-  huart4.Init.BaudRate = LORA_UART_BAUD;   /* LoRa 透明传输：必须与模组串口波特率一致（115200） */
+  huart4.Init.BaudRate = OPS_UART_BAUD;   /* 新车 UART4 专用于 OPS */
   huart4.Init.WordLength = UART_WORDLENGTH_8B;
   huart4.Init.StopBits = UART_STOPBITS_1;
   huart4.Init.Parity = UART_PARITY_NONE;
   huart4.Init.Mode = UART_MODE_TX_RX;
   huart4.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart4.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart4.Init.OverSampling = UART_OVERSAMPLING_8;
   if (HAL_UART_Init(&huart4) != HAL_OK)
   {
     Error_Handler();

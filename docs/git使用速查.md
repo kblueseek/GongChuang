@@ -1,5 +1,7 @@
 # Git 分支协作速查
 
+> 新车维护使用 GongChuang_NewCar，当前分支 newcar；main 与 vision 的描述属于历史工作流。执行命令前先确认 git status / git branch --show-current，避免回到旧车分支。
+
 GongChuang 项目只有一个远程仓库，里面两条分支：
 
 | 分支 | 内容 | 谁维护 | 本地文件夹 |

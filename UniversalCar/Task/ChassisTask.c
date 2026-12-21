@@ -166,6 +166,11 @@ static void Chassis_Disable(void)
     PID_Clear(&Chassis.PosPidX);
     PID_Clear(&Chassis.PosPidY);
     PiCommand.ReturnHome = 0;         /* 失能时取消未完成的回零 */
+    /* 失能边沿把位姿/航向目标一并作废：否则下次使能重新锁存航向时，
+       TargetYawValid 还是 1，会把"上一次 POSE 的目标角度"当成当前要去的
+       方向（手动转完再失能/使能，车会自己转回 yaw=0 就是这个原因）。 */
+    PiCommand.PosTarget.Valid = 0;
+    PiCommand.TargetYawValid = 0;
 #if CHASSIS_HEADING_ENABLE
     s_HeadingValid = 0;               /* 下次使能重新锁存当前朝向，不往回拧 */
 #endif
@@ -234,19 +239,11 @@ static void Chassis_OdometryUpdate(void)
        时只是不用它的位置，OPS_* 仍然可以在调试器里看，方便和编码器对比精度。 */
     Ops_Poll(HAL_GetTick());
 
+    /* OPS 只接管位置；编码器差分、轮速和实际车速始终更新。
+       不能在 OPS 在线时提前 return，否则轮速/车速会一直保留旧值。 */
+    uint8_t opsPosition = 0;
 #if OPS_USE_FOR_ODOMETRY
-    /* ---- 位置来源：OPS 优先，编码器兜底 ----
-       OPS 在线且已完成航向对齐时，世界系位置直接取它的全局 X/Y（精度不随
-       轮子打滑/麦轮侧滑漂）。同时把编码器差分基准刷成当前值：OPS 一旦掉线
-       立刻切回下面那套编码器积分，基准不会是上电时的 0，不会跳变。
-       速度/轮速仍由编码器算（OPS 掉线时照常可用），所以这里只接管 Pos。 */
-    if (Ops_GetPosition(&Chassis.Pos.X, &Chassis.Pos.Y)) {
-        for (int i = 0; i < 4; i++)
-            Chassis.WheelLastCount[i] = Chassis.Wheel[i].Position.RawCount;
-        s_OdomTick = HAL_GetTick();
-        Chassis.OdomReady = 1;
-        return;
-    }
+    opsPosition = Ops_GetPosition(&Chassis.Pos.X, &Chassis.Pos.Y);
 #endif
 
     /* 首帧：等 4 轮都收到编码器反馈后再初始化差分基准，避免起始跳变 */
@@ -309,8 +306,10 @@ static void Chassis_OdometryUpdate(void)
     float yawRad = Imu.Yaw * PI / 180.0f;
     float cosY = cosf(yawRad);
     float sinY = sinf(yawRad);
-    Chassis.Pos.X += dx * cosY - dy * sinY;
-    Chassis.Pos.Y += dx * sinY + dy * cosY;
+    if (!opsPosition) {
+        Chassis.Pos.X += dx * cosY - dy * sinY;
+        Chassis.Pos.Y += dx * sinY + dy * cosY;
+    }
 }
 
 // 位置闭环
@@ -419,6 +418,14 @@ void ChassisTask(void const* argument)
             }
         }
 
+        /* ---- 里程计：每拍都更新，失能时也跑 ----
+           位置只在 Chassis_OdometryUpdate 里写，而 OPS 的在线判定/上电配置
+           （SEND_TIME / POS_CLEAR / 轮径）也在它的 Ops_Poll 里。以前这一句放在
+           使能分支后面，失能时被 continue 跳过：没接树莓派/手柄时 Enabled 恒 0，
+           结果 OPS 永远不配置、Chassis.Pos 恒为 0（调试时看起来像"没数据"）。
+           失能时跑里程计不会输出动力，只是维护位置和 OPS 链路。 */
+        Chassis_OdometryUpdate();
+
         /* ---- 使能判定：单一使能状态 PiCommand.Enabled（手柄 start=使能 / B=失能，Pi 离线自主失能） ----
            失能不松轴：周期发 4 轮速度 0，走加速度曲线平滑减速并保持锁轴静止。 */
         if (PiCommand.Enabled)
@@ -508,9 +515,6 @@ void ChassisTask(void const* argument)
             Chassis_PoseControl(PiCommand.PosTarget.X, PiCommand.PosTarget.Y);
         else if (PiCommand.ReturnHome)
             Chassis_PoseControl(0.0f, 0.0f);
-
-        /* ---- 里程计：积分车体速度 → 世界系位置 ---- */
-        Chassis_OdometryUpdate();
 
         float rpm[4];
         Chassis_MecanumCalc(rpm);

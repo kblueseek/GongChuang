@@ -25,8 +25,10 @@
       动作不只有给 407 的指令，还能：
         · script        启动任意程序（例如视觉识别窗口、标定脚本）；
         · align         跑视觉程序并读回 JSON，用视觉结果修正小车位姿；
+        · init          直接写里程计：把车当前物理位置定义成给定 odom（不靠视觉），
+                        发车前在启停区清漂移；
         · calibrate     圆环工位视觉矫正：识别三圆环并把中间环对到画面基准，
-                        然后把 407 里程计重置到对准位置（参数 = 圆环 odom x,y）；
+                        然后把里程计写成给定值（参数 = 车体对准后应处的 odom）；
         · vision_pick   视觉识别物料后自动执行定点抓取；
         · pick / place  抓取/放置宏（云台+夹爪+延时）。
 
@@ -96,12 +98,14 @@ import math
 import re
 import os
 import queue
+import signal
 import threading
 import time
 from collections import deque
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from car_interfaces.msg import Pose2D
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -122,14 +126,19 @@ NODES_PATH = os.path.join(HERE, "nodes.json")
 TUNE_PROFILE_PATH = os.path.join(HERE, "tune_profile.json")
 
 # 视觉跟踪 PID（color_pick 用的云台速度环）：直接读写这个 JSON，不走 407 调参通道。
-# gimbal_track_pick.py 每次启动都会读它，所以改完、下次执行 color_pick 就生效。
+# vision_node 的 color_pick 业务每次开始都会读它，所以改完、下次执行 color_pick 就生效。
 TRACK_PID_PATH = os.path.normpath(
     os.path.join(HERE, "..", "vision", "config", "track_pid.json"))
 
 # 视觉对环 PID（vision_put 用的云台速度环）：另一套参数，另一份 JSON。
-# vision_put_align.py 每次启动读它，所以改完、下次执行 vision_put 就生效。
+# vision_node 的 vision_put 业务每次开始读它，所以改完、下次执行 vision_put 就生效。
 PUT_PID_PATH = os.path.normpath(
     os.path.join(HERE, "..", "vision", "config", "vision_put.json"))
+
+# 视觉矫正参数（calibrate 用的底盘对位 PID / 滞环 / 收敛）：又一份 JSON。
+# vision_node 的 calibrate 业务每次开始读它，所以改完、下次执行 calibrate 就生效。
+CAL_PID_PATH = os.path.normpath(
+    os.path.join(HERE, "..", "vision", "config", "calibrate.json"))
 
 # 舵机角度（夹爪 / 载物盘）：滑杆改动自动保存，下次开 GUI 恢复。
 # 直接发 /cmd_servo，由 f407_bridge 转发 F407，不经过 motion_planner。
@@ -172,10 +181,19 @@ COMMAND_TYPES = {
     'cam':       {'params': 'deg', 'hint': '相机角度(0~180)'},
     'enable':    {'params': 'en', 'hint': 'true=使能 / false=失能'},
     'delay':     {'params': 'ms', 'hint': '原地等待毫秒数'},
-    'calibrate': {'params': 'x_m,y_m', 'hint': '圆环工位视觉矫正：中间圆环的里程计坐标(米)，'
-                 '例：-2.169,1.061。执行时开摄像头识别三个圆环，小步动车把中间环对到'
-                 '画面标定基准，然后把 407 里程计重置到对准位置，清除累计误差。'
-                 '失败/超时会跳过这一条。触发前确保 vision/main.py 没占用摄像头'},
+    'init':      {'params': 'x_m,y_m[,yaw_deg]',
+                 'hint': '直接写里程计（发 /set_odom）：执行瞬间车所在的物理位置 = '
+                 '这里填的 odom 坐标 (米, 米, 度)。不靠视觉、不靠圆环，放在发车/启停区'
+                 '把累计漂移一次清掉。yaw_deg 可省略 = 保持当前航向。执行时会等 /odom '
+                 '真的变成目标值（默认最多 3s）再走下一条。'},
+    'calibrate': {'params': 'x_m,y_m[,yaw_deg]',
+                 'hint': '圆环工位视觉矫正：填入"车体对准后应该处在的里程计坐标"(米)，'
+                 '例：2.0,1.0。由 vision_node 的 calibrate 业务用共享摄像头识别三个圆环，'
+                 '小步动车把中间环对到画面标定基准，然后把这个 odom 坐标写进 /set_odom，'
+                 '清除累计误差。第三个参数 yaw_deg 可选：填了就把校准后车体航向(度)一并写入 '
+                 'odom；不填则沿用 calibrate.json 的 align_yaw_deg（通常为空 = 只修位置、'
+                 '不动航向）。失败/超时会跳过这一条。'
+                 '不要再同时跑旧的 vision/main.py（会抢摄像头）'},
     'comment':   {'params': 'text', 'hint': '注释文本(可含逗号)'},
 
     # ---- 复杂动作（motion_planner 里实现）----
@@ -200,17 +218,18 @@ COMMAND_TYPES = {
                 '例：0,-40,0,150,120,35,800'
     },
     'place': {
-        'params': 'yaw_deg,lift_deg,safe_lift_deg,extend_deg,gripper_open,gripper_close,settle_ms',
-        'hint': '放置宏：到安全位→下降到放置位→张爪→抬起。'
-                '例：0,-40,0,150,120,35,800'
+        'params': 'yaw_deg,lift_deg,extend_deg[,gripper_open'
+                  '[,gripper_close[,settle_ms]]]',
+        'hint': '放置宏：直接到放置位→张爪；不再经过安全高度，也不再自动抬回。'
+                '需要抬起/收回就在后面紧跟 gimbal_lift。例：0,-40,150,120,35,800'
     },
     # ---- 任务码驱动动作（参数可写任务码占位符 $b1c1$/$b1p1$/$b2c1$/$b2p1$…）----
     'color_pick': {
         'params': 'color',
         'hint': '云台跟随到指定颜色物料上方，只跟随不抓取（阻塞，等到位才走下一句）。'
                 'color=1~6 或占位符，例：$b1c1$；也可写 open / close：'
-                'open=提前把视觉进程和摄像头点起来（不阻塞，车没到工位时先跑），'
-                'close=关闭进程释放摄像头。连着抓多种颜色时 open 一次能省掉每次三四秒启动。'
+                'open=确认 vision_node 在线（摄像头常开，不阻塞），close=停止当前视觉业务'
+                '（摄像头不关）。动作由 vision_node 的 color_pick 业务执行。'
     },
     'track_debug': {
         'params': 'color',
@@ -219,7 +238,8 @@ COMMAND_TYPES = {
     },
     'vision_put': {
         'params': 'ring,target_x,target_y',
-        'hint': '盲放到大概位置之后的视觉对环（阻塞约 4~6s）：用圆环检测找到环心，'
+        'hint': '盲放到大概位置之后的视觉对环（阻塞约 4~6s，由 vision_node 的 vision_put 业务执行）：'
+                '用圆环检测找到环心，'
                 '把环心推到画面固定像素——摄像头和夹爪相对位置固定，'
                 '"环心落到目标像素"就等于"夹爪正对环心"，不需要识别物料。'
                 'ring=0 取离目标像素最近的环（1~3 可指定左/中/右）；'
@@ -233,8 +253,14 @@ COMMAND_TYPES = {
                 '前面必须先有 calibrate 对位。可写占位符 $b1p1$'
     },
     'double_put': {
-        'params': 'number',
-        'hint': '叠放到第一批上方（环上已有物料，层+1）。同 number_put，例：$b2p1$'
+        'params': 'yaw_deg,lift_deg,extend_deg[,use_last'
+                  '[,offset_yaw[,offset_lift[,offset_ext]]]]',
+        'hint': '叠放/暂存区放置。写三轴时按输入位姿放：use_last=1 优先用 '
+                'vision_put 记录的同工位最终位姿（不用再调），再减三轴偏移；'
+                'use_last=0 只用输入值。例：15.5,1450,600,1,0,0,0。'
+                '显式三轴模式不再自动加 stack_lift_deg，叠层高度直接写进 '
+                'lift_deg（或用负的 offset_lift 抬高）。'
+                '只写一个环号（如 $b2p1$）时保持旧的按环号查表模式。'
     },
     'place_tray': {
         'params': 'yaw_deg,lift_deg,extend_deg[,retract_deg[,lead_s]]',
@@ -294,11 +320,22 @@ def cmd_to_text(cmd: dict) -> str:
         return f"使能 {'开' if cmd.get('en', True) else '关'}"
     if name == 'delay':
         return f"等待 {cmd.get('ms', 0)} ms"
+    if name == 'init':
+        text = (f"里程计初始化 → odom=({cmd.get('x_m', 0):+.3f}, "
+                f"{cmd.get('y_m', 0):+.3f})m")
+        if cmd.get('yaw_deg') not in (None, ''):
+            text += f" {float(cmd['yaw_deg']):+.1f}°"
+        else:
+            text += " 保持航向"
+        return text
     if name == 'calibrate':
         if 'x_m' in cmd or 'y_m' in cmd:
-            return (f"视觉矫正 圆环odom=({cmd.get('x_m', 0):+.3f}, "
+            text = (f"视觉矫正 车体odom=({cmd.get('x_m', 0):+.3f}, "
                     f"{cmd.get('y_m', 0):+.3f})m")
-        return "视觉矫正（未填圆环坐标）"
+            if cmd.get('yaw_deg') not in (None, ''):
+                text += f" 航向={float(cmd['yaw_deg']):+.1f}°"
+            return text
+        return "视觉矫正（未填目标坐标）"
     if name == 'comment':
         return f"// {cmd.get('text', '')}"
     if name == 'script':
@@ -323,9 +360,9 @@ def cmd_to_text(cmd: dict) -> str:
     if name == 'color_pick':
         color = str(cmd.get('color', '?')).strip().lower()
         if color == 'open':
-            return '打开视觉进程（预热摄像头，不阻塞）'
+            return '确认视觉节点在线（摄像头常开，不阻塞）'
         if color == 'close':
-            return '关闭视觉进程（释放摄像头）'
+            return '停止当前视觉业务（摄像头不关）'
         return f"云台跟随物料 颜色={cmd.get('color', '?')}"
     if name == 'track_debug':
         text = f"跟踪调试 颜色={cmd.get('color', '?')}（一直跟，■停止）"
@@ -335,6 +372,19 @@ def cmd_to_text(cmd: dict) -> str:
     if name == 'number_put':
         return f"放到圆环 {cmd.get('number', '?')}"
     if name == 'double_put':
+        if any(k in cmd for k in ('yaw_deg', 'lift_deg', 'extend_deg')):
+            text = (f"叠放 yaw={cmd.get('yaw_deg', 0)}° "
+                    f"lift={cmd.get('lift_deg', 0)}° "
+                    f"ext={cmd.get('extend_deg', 0)}°")
+            if int(float(cmd.get('use_last', 0) or 0)):
+                text += '，用上次视觉闭环'
+            offs = (cmd.get('offset_yaw_deg', 0), cmd.get('offset_lift_deg', 0),
+                    cmd.get('offset_extend_deg', 0))
+            if any(float(v or 0) for v in offs):
+                text += (f"，偏移({float(offs[0] or 0):+g},"
+                         f"{float(offs[1] or 0):+g},"
+                         f"{float(offs[2] or 0):+g})")
+            return text
         return f"叠放到圆环 {cmd.get('number', '?')}"
     if name == 'place_tray':
         text = (f"放到载物盘 yaw={cmd.get('yaw_deg', 0)}° "
@@ -401,9 +451,19 @@ def build_cmd(name: str, params_str: str) -> dict:
         return {'cmd': name, 'en': en}
     if name == 'delay':
         return {'cmd': name, 'ms': int(float(parts[0])) if parts else 0}
+    if name == 'init':
+        vals = [float(p) for p in parts] + [0.0, 0.0]
+        cmd = {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        if len(parts) > 2:
+            cmd['yaw_deg'] = float(parts[2])
+        return cmd
     if name == 'calibrate':
         vals = [float(p) for p in parts] + [0.0, 0.0]
-        return {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        cmd = {'cmd': name, 'x_m': vals[0], 'y_m': vals[1]}
+        # 第三个参数是可选的 yaw：填了就随校准一起写进 odom，不填只修位置。
+        if len(parts) > 2:
+            cmd['yaw_deg'] = float(parts[2])
+        return cmd
 
     # ---- 复杂动作都用竖线分隔，避免参数里带逗号（比如脚本参数） ----
     if name in ('script', 'align', 'vision_pick'):
@@ -440,6 +500,18 @@ def build_cmd(name: str, params_str: str) -> dict:
             cmd['target_x'] = float(parts[1])
         if len(parts) > 2:
             cmd['target_y'] = float(parts[2])
+        return cmd
+
+    if name == 'double_put' and len(parts) >= 2:
+        # 显式三轴模式（暂存区）：yaw,lift,ext[,use_last[,off_yaw[,off_lift[,off_ext]]]]
+        keys = ('yaw_deg', 'lift_deg', 'extend_deg', 'use_last',
+                'offset_yaw_deg', 'offset_lift_deg', 'offset_extend_deg')
+        cmd = {'cmd': name}
+        for key, value in zip(keys, parts):
+            try:
+                cmd[key] = int(float(value)) if key == 'use_last' else float(value)
+            except ValueError:
+                continue
         return cmd
 
     if name in ('color_pick', 'number_put', 'double_put'):
@@ -489,7 +561,7 @@ def build_cmd(name: str, params_str: str) -> dict:
                 pass
         return cmd
 
-    if name in ('pick', 'place'):
+    if name == 'pick':
         vals = [float(p) for p in parts] + [0.0] * 7
         return {'cmd': name,
                 'yaw_deg': vals[0],
@@ -499,6 +571,17 @@ def build_cmd(name: str, params_str: str) -> dict:
                 'gripper_open': vals[4] if len(parts) > 4 else 120.0,
                 'gripper_close': vals[5] if len(parts) > 5 else 35.0,
                 'settle_ms': int(vals[6]) if len(parts) > 6 else 800}
+
+    if name == 'place':
+        # place 不再有 safe_lift_deg：第 3 个参数直接是 extend。
+        vals = [float(p) for p in parts] + [0.0] * 6
+        return {'cmd': name,
+                'yaw_deg': vals[0],
+                'lift_deg': vals[1],
+                'extend_deg': vals[2],
+                'gripper_open': vals[3] if len(parts) > 3 else 120.0,
+                'gripper_close': vals[4] if len(parts) > 4 else 35.0,
+                'settle_ms': int(vals[5]) if len(parts) > 5 else 800}
 
     return {'cmd': name}
 
@@ -512,28 +595,28 @@ def wrap_deg(a: float) -> float:
 # (参数编号, 键名, 显示名, 最小, 最大, 步长, 默认值, 是否整数)
 # 编号必须和 F407 的 PiComm.h / pi_comm.py 一致。
 TUNE_PARAMS = [
-    (0x01, 'max_vx',    '前进最大速度 (m/s)',    0.0, 3.0, 0.01, 1.0, False),
+    (0x01, 'max_vx',    '前进最大速度 (m/s)',    0.0, 3.0, 0.01, 1.5, False),
     (0x02, 'max_vy',    '平移最大速度 (m/s)',    0.0, 3.0, 0.01, 1.0, False),
-    (0x03, 'max_wz',    '转向最大角速度 (rad/s)', 0.0, 8.0, 0.05, 3.0, False),
-    (0x04, 'max_rpm',   '单轮最大转速 (RPM)',    0,   600, 5,    300, True),
-    (0x05, 'pos_kp',    '位置环 Kp',             0.0,  8.0, 0.01, 1.5, False),
-    (0x06, 'pos_ki',    '位置环 Ki',             0.0,  5.0, 0.01, 0.3, False),
-    (0x07, 'pos_kd',    '位置环 Kd',             0.0,  5.0, 0.01, 0.2, False),
-    (0x08, 'head_kp',   '转向环 Kp',             0.0, 20.0, 0.05, 4.0, False),
-    (0x09, 'head_ki',   '转向环 Ki',             0.0, 10.0, 0.01, 0.0, False),
+    (0x03, 'max_wz',    '转向最大角速度 (rad/s)', 0.0, 8.0, 0.05, 2.65, False),
+    (0x04, 'max_rpm',   '单轮最大转速 (RPM)',    0,   600, 5,    400, True),
+    (0x05, 'pos_kp',    '位置环 Kp',             0.0,  8.0, 0.01, 1.74, False),
+    (0x06, 'pos_ki',    '位置环 Ki',             0.0,  5.0, 0.01, 0.0, False),
+    (0x07, 'pos_kd',    '位置环 Kd',             0.0,  5.0, 0.01, 0.0, False),
+    (0x08, 'head_kp',   '转向环 Kp',             0.0, 20.0, 0.05, 2.15, False),
+    (0x09, 'head_ki',   '转向环 Ki',             0.0, 10.0, 0.01, 0.01, False),
     (0x0A, 'head_kd',   '转向环 Kd',             0.0, 10.0, 0.01, 0.0, False),
-    (0x0B, 'gim_yaw_kp',  '云台yaw环 Kp',         0.0, 100.0, 0.5, 20.0, False),
+    (0x0B, 'gim_yaw_kp',  '云台yaw环 Kp',         0.0, 100.0, 0.5, 10.0, False),
     (0x0C, 'gim_yaw_ki',  '云台yaw环 Ki',         0.0, 20.0, 0.05, 0.0, False),
-    (0x0D, 'gim_yaw_kd',  '云台yaw环 Kd',         0.0, 10.0, 0.05, 0.0, False),
-    (0x0E, 'gim_lift_kp', '云台lift环 Kp',        0.0, 100.0, 0.5, 20.0, False),
+    (0x0D, 'gim_yaw_kd',  '云台yaw环 Kd',         0.0, 10.0, 0.05, 0.35, False),
+    (0x0E, 'gim_lift_kp', '云台lift环 Kp',        0.0, 100.0, 0.5, 8.5, False),
     (0x0F, 'gim_lift_ki', '云台lift环 Ki',        0.0, 20.0, 0.05, 0.0, False),
-    (0x10, 'gim_lift_kd', '云台lift环 Kd',        0.0, 10.0, 0.05, 0.0, False),
-    (0x11, 'gim_ext_kp',  '云台extend环 Kp',      0.0, 100.0, 0.5, 20.0, False),
+    (0x10, 'gim_lift_kd', '云台lift环 Kd',        0.0, 10.0, 0.05, 0.2, False),
+    (0x11, 'gim_ext_kp',  '云台extend环 Kp',      0.0, 100.0, 0.5, 11.5, False),
     (0x12, 'gim_ext_ki',  '云台extend环 Ki',      0.0, 20.0, 0.05, 0.0, False),
-    (0x13, 'gim_ext_kd',  '云台extend环 Kd',      0.0, 10.0, 0.05, 0.0, False),
-    (0x14, 'gim_yaw_speed',  '云台yaw最大速度 °/s',   0.0, 2000.0, 5.0, 120.0, False),
-    (0x15, 'gim_lift_speed', '云台lift最大速度 °/s',  0.0, 2000.0, 5.0, 400.0, False),
-    (0x16, 'gim_ext_speed',  '云台extend最大速度 °/s', 0.0, 2000.0, 5.0, 300.0, False),
+    (0x13, 'gim_ext_kd',  '云台extend环 Kd',      0.0, 10.0, 0.05, 0.15, False),
+    (0x14, 'gim_yaw_speed',  '云台yaw最大速度 °/s',   0.0, 2000.0, 5.0, 1615.0, False),
+    (0x15, 'gim_lift_speed', '云台lift最大速度 °/s',  0.0, 2000.0, 5.0, 1545.0, False),
+    (0x16, 'gim_ext_speed',  '云台extend最大速度 °/s', 0.0, 2000.0, 5.0, 1485.0, False),
 ]
 
 TUNE_GROUPS = [
@@ -592,15 +675,23 @@ PUT_PARAMS = [
     ('kd_extend',        '对环extend Kd',          0.0,  2.0, 0.005, 0.015, False),
     ('max_yaw_deg_s',    'yaw速度限幅 °/s',        10.0, 2000.0, 5.0, 780.0, False),
     ('max_extend_deg_s', 'extend速度限幅 °/s',     10.0, 2000.0, 5.0, 1155.0, False),
-    ('deadband_px',      '控制死区 (px)',          0.0, 100.0, 1.0, 8.0, False),
+    ('deadband_px',      '控制死区 (px)',          0.0, 100.0, 1.0, 2.0, False),
     ('deriv_tau',        '微分低通 τ (s)',         0.0,  0.5, 0.01, 0.05, False),
-    ('tol_px',           '判定对环成功 (px)',      0.0, 100.0, 1.0, 10.0, False),
-    ('stable',           '连续成功帧数',            1,   30,  1,  6, True),
+    # 视觉误差一阶低通：越大圆心抖动传进云台越少，但滞后越大（约等于 τ）。
+    # 换环/丢环重捕时 vision_put 会自动重置滤波器。
+    ('filter_tau',       '视觉低通 τ (s)',         0.0,  0.5, 0.01, 0.15, False),
+    ('tol_px',           '判定对环成功 (px)',      0.0, 100.0, 1.0, 4.0, False),
+    ('stable',           '连续成功帧数',            1,   30,  1,  10, True),
     # 选定最近的那个环后只跟它：新观测离上次环心超过这个像素数就当作
     # 该环丢失（原地等），不会切到旁边别的环导致云台乱晃。
     ('lock_radius_px',   '锁定环最大偏移 (px)',    20.0, 400.0, 5.0, 150.0, False),
     ('max_target_distance_px', '目标环最大偏离 (px)', 50.0, 800.0, 10.0, 300.0, False),
-    ('roi_fraction',     '只看中心区域比例',        0.3, 1.0, 0.05, 0.65, False),
+    # 中间区域：左右/上下分别裁掉多少比例；高度不跟着宽度等比例裁。
+    # 默认左右各 0.175 = 中间 65% 宽，上下 0 = 整幅高。
+    ('roi_left_crop',    '左侧裁掉比例',            0.0, 1.0, 0.05, 0.175, False),
+    ('roi_right_crop',   '右侧裁掉比例',            0.0, 1.0, 0.05, 0.175, False),
+    ('roi_top_crop',     '顶部裁掉比例',            0.0, 1.0, 0.05, 0.0, False),
+    ('roi_bottom_crop',  '底部裁掉比例',            0.0, 1.0, 0.05, 0.0, False),
     ('yaw_sign',         'yaw 方向 (+1/-1)',       -1.0, 1.0, 2.0, -1.0, True),
     ('ext_sign',         'extend 方向 (+1/-1)',    -1.0, 1.0, 2.0, -1.0, True),
     # 夹爪正对环心时，环心落在画面的哪个像素。现场按实物摆正后读出来填这里。
@@ -613,11 +704,66 @@ PUT_PARAMS = [
 PUT_GROUPS = [
     ('对环 yaw 环', ('kp_yaw', 'ki_yaw', 'kd_yaw')),
     ('对环 extend 环', ('kp_extend', 'ki_extend', 'kd_extend')),
-    ('速度限幅 / 死区', ('max_yaw_deg_s', 'max_extend_deg_s', 'deadband_px', 'deriv_tau')),
+    ('速度限幅 / 死区 / 滤波', ('max_yaw_deg_s', 'max_extend_deg_s',
+                              'deadband_px', 'deriv_tau', 'filter_tau')),
     ('判定成功', ('tol_px', 'stable')),
-    ('搜索范围 / 锁环', ('roi_fraction', 'lock_radius_px', 'max_target_distance_px')),
+    ('搜索范围 / 锁环', ('lock_radius_px', 'max_target_distance_px')),
+    ('中间区域（裁掉左右/上下）', ('roi_left_crop', 'roi_right_crop',
+                                  'roi_top_crop', 'roi_bottom_crop')),
     ('目标像素（夹爪正对环心时环心所在位置）', ('target_x', 'target_y')),
     ('方向 / 到位确认', ('yaw_sign', 'ext_sign', 'settle_stable_s')),
+]
+
+# 视觉矫正参数（vision_node 的 calibrate 业务，存 vision/config/calibrate.json）。
+# 和上面两套云台速度环不同：这里控制的是底盘 /cmd_pose，单位是 mm、mm、度。
+# (键名, 显示名, 最小, 最大, 步长, 默认值, 是否整数)
+CAL_PARAMS = [
+    ('ctrl_kp_xy',           '对位 xy Kp (mm/s per mm)', 0.0,  5.0, 0.01, 1.0, False),
+    ('ctrl_ki_xy',           '对位 xy Ki',               0.0,  2.0, 0.005, 0.02, False),
+    ('ctrl_kd_xy',           '对位 xy Kd',               0.0,  2.0, 0.005, 0.15, False),
+    ('ctrl_kp_yaw',          '对位 yaw Kp (°/s per °)',  0.0,  5.0, 0.01, 1.0, False),
+    ('ctrl_ki_yaw',          '对位 yaw Ki',              0.0,  2.0, 0.005, 0.0, False),
+    ('ctrl_kd_yaw',          '对位 yaw Kd',              0.0,  2.0, 0.005, 0.15, False),
+    ('max_xy_speed_m_s',     '平移速度上限 m/s',          0.005, 0.3, 0.005, 0.06, False),
+    ('max_yaw_speed_deg_s',  '转向速度上限 °/s',          1.0,  60.0, 1.0, 15.0, False),
+    # F407 轮速是整数 RPM（1RPM≈4.08mm/s），低于 1RPM 会被截成 0；
+    # 误差还在停车阈值外时给最小速度，避免"有指令但车不动"。
+    ('min_xy_speed_m_s',     '平移最小速度 m/s',          0.0,  0.05, 0.001, 0.008, False),
+    ('min_yaw_speed_deg_s',  '转向最小速度 °/s',          0.0,  10.0, 0.5, 2.0, False),
+    ('ctrl_deadband_xy_mm',  'xy 死区 mm',               0.0,  20.0, 0.1, 0.5, False),
+    ('ctrl_deadband_yaw_deg', 'yaw 死区 °',              0.0,  5.0, 0.01, 0.15, False),
+    ('ctrl_deriv_tau',       '微分低通 τ (s)',           0.0,  0.5, 0.01, 0.1, False),
+    ('ctrl_filter_tau',      '视觉低通 τ (s)',           0.0,  1.0, 0.01, 0.15, False),
+    ('ctrl_stop_xy_mm',      '停车阈值 xy mm',           0.0,  20.0, 0.1, 1.0, False),
+    ('ctrl_stop_yaw_deg',    '停车阈值 yaw °',           0.0,  5.0, 0.01, 0.35, False),
+    ('ctrl_settle_s',        '停车后等待 s',             0.0,  2.0, 0.05, 0.2, False),
+    # 位置环 / 航向环 Kp 不在这里重复调：calibrate 自动取 F407 调参页
+    # 经 /tune_state 回传的 0x05 / 0x08。这里只留领先量限幅。
+    ('max_lead_xy_mm',       '单拍领先量上限 mm',         0.0, 200.0, 5.0, 80.0, False),
+    ('max_lead_yaw_deg',     '单拍航向领先上限 °',        0.0,  30.0, 0.5, 8.0, False),
+    ('converge_tol_xy_mm',   '验收容差 xy mm',           0.0,  20.0, 0.5, 2.0, False),
+    ('converge_tol_yaw_deg', '验收容差 yaw °',           0.0,  5.0, 0.1, 0.8, False),
+    ('converge_hold_frames', '连续收敛帧数',              1,    30,  1,   5, True),
+    ('timeout_s',            '单次矫正超时 s',            5.0, 120.0, 1.0, 45.0, False),
+    # 中间圆环要对到的画面像素；默认 = 检测器参考环心（不是画面中心）。
+    ('target_x',             '目标像素 X（中环）',        0.0, 1280.0, 1.0, 633.5, False),
+    ('target_y',             '目标像素 Y（中环）',        0.0, 720.0, 1.0, 321.59, False),
+    ('require_quality',      '严格质量门控 (0/1)',        0,     1,   1,   0, True),
+]
+
+CAL_GROUPS = [
+    ('底盘对位 xy 环', ('ctrl_kp_xy', 'ctrl_ki_xy', 'ctrl_kd_xy')),
+    ('底盘对位 yaw 环', ('ctrl_kp_yaw', 'ctrl_ki_yaw', 'ctrl_kd_yaw')),
+    ('速度限幅 / 死区 / 滤波', ('max_xy_speed_m_s', 'max_yaw_speed_deg_s',
+                              'min_xy_speed_m_s', 'min_yaw_speed_deg_s',
+                              'ctrl_deadband_xy_mm', 'ctrl_deadband_yaw_deg',
+                              'ctrl_deriv_tau', 'ctrl_filter_tau')),
+    ('滞环 / 停车', ('ctrl_stop_xy_mm', 'ctrl_stop_yaw_deg', 'ctrl_settle_s')),
+    ('位姿领先限幅（Kp 跟随调参页）', ('max_lead_xy_mm', 'max_lead_yaw_deg')),
+    ('收敛 / 超时', ('converge_tol_xy_mm', 'converge_tol_yaw_deg',
+                     'converge_hold_frames', 'timeout_s')),
+    ('目标像素（中间环心）', ('target_x', 'target_y')),
+    ('质量门控', ('require_quality',)),
 ]
 
 # 舵机角度（上位机直接下发 /cmd_servo）：(键名, 显示名, 最小, 最大, 步长, 默认值)
@@ -676,7 +822,29 @@ class GuiRosNode(Node):
         self.create_subscription(String, '/task_code', self._cb_task_code, 10)
         self.create_subscription(String, '/task_code_decoded', self._cb_task_code_decoded, 10)
 
+        # ---------------- 视觉参数同步（PC 上位机远程调参） ----------------
+        # 滑杆改的是 vision/config/*.json；GUI 在 PC 上跑时本地文件 Pi 读不到，
+        # 所以同时把改动发给 vision_node，由它写回 Pi 自己的 vision/config/。
+        # config_state 是 TRANSIENT_LOCAL：后启动的 GUI 也能收到 Pi 当前的真实值。
+        self.pub_vision_config = self.create_publisher(
+            String, '/vision/config_set', 10)
+        self.vision_configs = {}    # 文件名 -> Pi 上的完整配置（App 消费后清空）
+        _cfg_qos = QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, '/vision/config_state',
+                                 self._cb_vision_config, _cfg_qos)
+
+        # ---------------- Pi 侧权威调参存档 ----------------
+        # f407_bridge 会把 /cmd_tune 落盘到 Pi 的 ~/.ros/tune_profile.json，并在这里
+        # 广播。TRANSIENT_LOCAL：后启动的上位机也能立刻拿到 Pi 上真正生效的值，
+        # 不会再拿本机（可能是默认或过期的）tune_profile.json 去覆盖 Pi。
+        self.tune_profile = None    # {参数编号: 数值}，App 消费后清空
+        self.create_subscription(String, '/tune_profile_state',
+                                 self._cb_tune_profile, _cfg_qos)
+
         self.odom = None            # (x, y, theta) 米/米/弧度
+        self.odom_t = 0.0           # 最后一次收到 /odom 的时刻（monotonic 秒），用来判断断连
         self.traj = []              # 历史轨迹 [(x,y), ...]（里程计系）
         self.motion_state = ''
         self.robot_status = None    # [state, err, mask]
@@ -697,6 +865,8 @@ class GuiRosNode(Node):
         theta = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                            1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.odom = (msg.pose.pose.position.x, msg.pose.pose.position.y, theta)
+        # 打个时间戳，界面用它判断"多久没收到了"
+        self.odom_t = time.monotonic()
         self.traj.append((self.odom[0], self.odom[1]))
         if len(self.traj) > 4000:               # 别无限长
             del self.traj[:len(self.traj) - 4000]
@@ -737,6 +907,23 @@ class GuiRosNode(Node):
         if len(msg.data) >= 2:
             self.tune_ack[int(round(msg.data[0]))] = float(msg.data[1])
 
+    def _cb_tune_profile(self, msg: String):
+        """f407_bridge 广播的 Pi 侧调参存档；App 在 _refresh 里消费。"""
+        try:
+            payload = json.loads(msg.data)
+        except Exception:  # noqa: BLE001
+            return
+        tune = payload.get('tune') if isinstance(payload, dict) else None
+        if not isinstance(tune, dict):
+            return
+        parsed = {}
+        for key, value in tune.items():
+            try:
+                parsed[int(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        self.tune_profile = parsed
+
     def _cb_odom_shift(self, msg: Pose2D):
         """里程计被视觉矫正重置（calibrate 指令生效）：记下坐标系平移量，由
         App 在刷新循环里同步"车起点"锚点。可能连续来多次，只保留最新一次。"""
@@ -752,16 +939,50 @@ class GuiRosNode(Node):
             return
         self.task_code = data if isinstance(data, dict) else None
 
+    # ---------------- 视觉参数同步（PC 上位机远程调参） ----------------
+
+    def _cb_vision_config(self, msg: String):
+        """vision_node 广播的 Pi 端真实参数；App 在 _refresh 里消费。"""
+        try:
+            payload = json.loads(msg.data)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(payload, dict):
+            return
+        name = str(payload.get('file') or '')
+        data = payload.get('data')
+        if name and isinstance(data, dict):
+            self.vision_configs[name] = data
+
+    def push_vision_config(self, filename: str, patch: dict) -> bool:
+        """把拖过的视觉参数发给树莓派。返回 False = 没发现 vision_node。"""
+        if not patch:
+            return True
+        self.pub_vision_config.publish(String(data=json.dumps(
+            {'file': filename, 'patch': patch}, ensure_ascii=False)))
+        return self.pub_vision_config.get_subscription_count() > 0
+
     def send_sequence(self, commands: list) -> bool:
-        """下发一段指令序列。返回 False = 没有节点在听 /motion_load（motion_planner 没起来）。"""
-        if self.pub_load.get_subscription_count() == 0:
-            return False
+        """下发一段指令序列。返回 False = 等了几秒还是没发现 /motion_load 的订阅者。
+
+        为什么要等：ROS 2 的「发现」是异步的。树莓派那边刚起、或者网络抖一下，
+        上位机这边可能还没看到 motion_planner 的订阅，计数是 0。
+        以前一读到 0 就直接拒发，结果车明明是好的却怎么点都不动。
+        现在先等最多 3 秒；等不到也照样发出去（没人听也没坏处），
+        只是返回 False 提醒一句。
+        """
+        found = False
+        for _ in range(30):                    # 30 × 0.1 秒 = 最多等 3 秒
+            if self.pub_load.get_subscription_count() > 0:
+                found = True
+                break
+            time.sleep(0.1)
         # 执行前重新使能：底部【停止】会整车失能，不重新使能的话下发后车不动
         self.send_enable(True)
         s = String()
         s.data = json.dumps(commands, ensure_ascii=False)
         self.pub_load.publish(s)
-        return True
+        return found
 
     def send_stop(self):
         """■ 停止：状态机停在原地，同时整车失能（和手柄 B 键同一套效果）。"""
@@ -929,6 +1150,11 @@ class App:
         self._tune_pending = {}
         self._tune_after = None
         self._tune_was_online = False
+        # 这次会话里用户亲手拖过的键：Pi 存档同步时不覆盖它们（否则拖动瞬间
+        # 收到一条稍早的存档，滑杆会被拽回去）。
+        self._tune_dirty = set()
+        self._tune_from_pi = False      # 已经拿到 Pi 的权威存档
+        self._tune_online_since = None  # F407 本次上线的时刻（等存档用）
         self.tune_status = tk.StringVar(value='调参：等待 /f407_online…')
 
         # ---------- 视觉跟踪 PID（color_pick 速度环，存 vision/config/track_pid.json） ----------
@@ -953,6 +1179,16 @@ class App:
         self._put_applying = False
         self._put_dirty = set()
         self.put_status = tk.StringVar(value='')
+
+        # ---------- 视觉矫正参数（calibrate 用，存 vision/config/calibrate.json） ----------
+        self.cal_tune = {key: float(default)
+                         for (key, _label, _lo, _hi, _step, default, _is_int) in CAL_PARAMS}
+        self._load_cal_profile()
+        self.cal_scales = {}
+        self._cal_after = None
+        self._cal_applying = False
+        self._cal_dirty = set()
+        self.cal_status = tk.StringVar(value='')
 
         # ---------- 舵机角度（夹爪/载物盘，上位机直接 /cmd_servo） ----------
         self.servo_vals = {key: float(default)
@@ -1042,7 +1278,11 @@ class App:
 
         ttk.Label(tab, text='动作序列（从上到下依次执行）',
                   font=('', 11, 'bold')).pack(anchor='w')
-        self.listbox = tk.Listbox(tab, width=44, height=16)
+        # EXTENDED：Ctrl/Shift 多选，方便一次删多条；exportselection=False
+        # 防止焦点移到按钮上时 Tk 把选中项清掉（否则"选中再点删除"会失效）。
+        self.listbox = tk.Listbox(tab, width=44, height=16,
+                                  selectmode=tk.EXTENDED,
+                                  exportselection=False)
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=4)
 
         # 编辑器和【节点动作序列】共用同一套控件生成逻辑，只是目标列表不同
@@ -1096,12 +1336,13 @@ class App:
 
         on_type('move')
 
-        def add():
+        def build_entry_cmd():
+            """把"类型 + 参数输入框 + 转速框"变成一条指令；失败返回 None。"""
             try:
                 cmd = build_cmd(cmd_type.get(), entry.get())
             except Exception as e:  # noqa: BLE001
                 messagebox.showerror('参数错误', f'参数解析失败：{e}')
-                return
+                return None
             # spin_scan 的转速框：填了就写进 speed_dps（覆盖参数里的第 2 个值）
             if cmd.get('cmd') == 'spin_scan':
                 txt = spin_entry.get().strip()
@@ -1110,18 +1351,48 @@ class App:
                         sp = float(txt)
                     except ValueError:
                         messagebox.showerror('参数错误', f'转速要填数字：{txt!r}')
-                        return
+                        return None
                     if not (5.0 <= sp <= 90.0):
                         messagebox.showerror(
                             '参数错误',
                             f'转速 {sp:g} 超出范围（planner 限制 5~90，'
                             f'建议 15~45；再快远处点云会拖成扇形）')
-                        return
+                        return None
                     cmd['speed_dps'] = sp
+            return cmd
+
+        def add():
+            """追加到序列末尾。"""
+            cmd = build_entry_cmd()
+            if cmd is None:
+                return
             cmds = get_cmds()
             cmds.append(cmd)
-            listbox.insert(tk.END, cmd_to_text(cmd))
+            listbox.insert(tk.END, self._cmd_text(cmd))
             entry.delete(0, tk.END)
+            # 滚到新加的那条并选中，否则长序列里看不到刚加的动作。
+            listbox.selection_clear(0, tk.END)
+            listbox.selection_set(tk.END)
+            listbox.activate(tk.END)
+            listbox.see(tk.END)
+            on_change()
+
+        def insert_cmd():
+            """插入到**选中项之后**；没有选中就追加到末尾。"""
+            cmd = build_entry_cmd()
+            if cmd is None:
+                return
+            cmds = get_cmds()
+            sel = listbox.curselection()
+            pos = sel[-1] + 1 if sel else len(cmds)
+            pos = max(0, min(pos, len(cmds)))
+            cmds.insert(pos, cmd)
+            self._reload_actions(listbox, cmds)
+            entry.delete(0, tk.END)
+            listbox.selection_clear(0, tk.END)
+            listbox.selection_set(pos)
+            listbox.activate(pos)
+            listbox.see(pos)
             on_change()
 
         editrow = ttk.Frame(parent)
@@ -1138,16 +1409,31 @@ class App:
                 return
             cmds[i], cmds[j] = cmds[j], cmds[i]
             self._reload_actions(listbox, cmds)
+            # _reload_actions 会 delete+insert 整个列表，Tk 默认把视图滚回顶部。
+            # 必须重新选中移动后的那一行并 see()，否则长序列里看不到它移到哪了。
+            listbox.selection_clear(0, tk.END)
             listbox.selection_set(j)
+            listbox.activate(j)
+            listbox.see(j)
             on_change()
 
         def delete():
+            """删除所有选中项（支持 Ctrl/Shift 多选）。"""
             sel = listbox.curselection()
             if not sel:
                 return
-            i = sel[0]
-            del get_cmds()[i]
-            self._reload_actions(listbox, get_cmds())
+            cmds = get_cmds()
+            for i in sorted(sel, reverse=True):
+                if 0 <= i < len(cmds):
+                    del cmds[i]
+            self._reload_actions(listbox, cmds)
+            if cmds:
+                # 选中删除位置附近的一行，保持视图在操作处而不是跳回第一行。
+                pos = min(min(sel), len(cmds) - 1)
+                listbox.selection_clear(0, tk.END)
+                listbox.selection_set(pos)
+                listbox.activate(pos)
+                listbox.see(pos)
             on_change()
 
         def clear():
@@ -1210,17 +1496,33 @@ class App:
         listbox.bind('<Double-Button-1>', edit_selected)
 
         ttk.Button(addrow, text='＋添加', command=add).pack(side=tk.LEFT)
+        ttk.Button(addrow, text='插入', command=insert_cmd).pack(
+            side=tk.LEFT, padx=(2, 0))
+        # 多选开关：默认开（Ctrl/Shift 选多条一起删）。关掉就退回单选。
+        multi_var = tk.BooleanVar(value=True)
+
+        def toggle_multi():
+            listbox.configure(selectmode=(tk.EXTENDED if multi_var.get()
+                                          else tk.BROWSE))
+            if not multi_var.get():
+                sel = listbox.curselection()
+                listbox.selection_clear(0, tk.END)
+                if sel:
+                    listbox.selection_set(sel[0])
+
         ttk.Button(editrow, text='上移', command=lambda: move(-1)).pack(side=tk.LEFT, padx=2)
         ttk.Button(editrow, text='下移', command=lambda: move(+1)).pack(side=tk.LEFT, padx=2)
         ttk.Button(editrow, text='删除', command=delete).pack(side=tk.LEFT, padx=2)
         ttk.Button(editrow, text='复制', command=lambda: duplicate(1)).pack(side=tk.LEFT, padx=2)
         ttk.Button(editrow, text='批量复制', command=duplicate_many).pack(side=tk.LEFT, padx=2)
         ttk.Button(editrow, text='清空', command=clear).pack(side=tk.LEFT, padx=2)
-        ttk.Label(editrow, text='双击动作可改参数', foreground='gray').pack(
+        ttk.Checkbutton(editrow, text='多选', variable=multi_var,
+                        command=toggle_multi).pack(side=tk.LEFT, padx=2)
+        ttk.Label(editrow, text='双击改参数', foreground='gray').pack(
             side=tk.RIGHT, padx=4)
         return {'type': cmd_type, 'entry': entry, 'hint': hint,
                 'spin_entry': spin_entry, 'spin_row': spinrow,
-                'on_type': on_type, 'add': add}
+                'on_type': on_type, 'add': add, 'multi_var': multi_var}
 
     # ---------- 双击编辑单条动作 ----------
 
@@ -1399,7 +1701,9 @@ class App:
 
         ttk.Label(tab, text='该节点的动作（从上到下）：',
                   font=('', 10, 'bold')).pack(anchor='w', pady=(4, 0))
-        self.node_action_list = tk.Listbox(tab, width=44, height=9)
+        self.node_action_list = tk.Listbox(tab, width=44, height=9,
+                                           selectmode=tk.EXTENDED,
+                                           exportselection=False)
         self.node_action_list.pack(fill=tk.BOTH, expand=True, pady=(2, 2))
 
         self.node_editor = self._make_action_editor(
@@ -1595,6 +1899,9 @@ class App:
                   text='盲放后把圆环圆心推到固定像素的速度环，存在树莓派 '
                        'vision/config/vision_put.json。和上面的物料跟踪 PID 是两套'
                        '参数，改这里不影响 color_pick。拖完下次 vision_put 生效。'
+                       '「中间区域」左右/上下分别裁掉，保留中间一条；'
+                       '默认左右各裁 0.175（中间 65% 宽），上下不裁（整幅高）。'
+                       '四个比例都设 0 = 不裁（全画面）。'
                   ).pack(anchor='w')
 
         self._put_applying = True
@@ -1625,6 +1932,47 @@ class App:
         ttk.Button(put_row, text='恢复对环默认',
                    command=self._restore_put_defaults).pack(side=tk.LEFT)
         ttk.Label(put_box, textvariable=self.put_status, foreground='#2e7d32',
+                  wraplength=310).pack(anchor='w')
+
+        # ---------- 视觉矫正参数（calibrate 用，和上面两个云台环互不影响） ----------
+        cal_box = ttk.LabelFrame(tab, text='视觉矫正 PID（calibrate 用）', padding=4)
+        cal_box.pack(fill=tk.X, pady=(6, 3))
+        ttk.Label(cal_box, foreground='#666', wraplength=310,
+                  text='圆环工位对位的底盘 PID / 滞环 / 收敛参数，存在树莓派 '
+                       'vision/config/calibrate.json。控制的是底盘 /cmd_pose，'
+                       '和上面两个云台速度环是两套参数。改完下次 calibrate 生效。'
+                       '位置/航向环 Kp 直接跟随 F407 调参页（/tune_state），'
+                       '这里不再重复调。'
+                  ).pack(anchor='w')
+
+        self._cal_applying = True
+        for title, keys in CAL_GROUPS:
+            grp = ttk.LabelFrame(cal_box, text=title, padding=2)
+            grp.pack(fill=tk.X, pady=2)
+            for key in keys:
+                spec = next(s for s in CAL_PARAMS if s[0] == key)
+                _k, label, vmin, vmax, step, default, is_int = spec
+                val = self.cal_tune.get(key, float(default))
+                row = ttk.Frame(grp)
+                row.pack(fill=tk.X)
+                var = tk.StringVar(value=f'{val:g}')
+                scale = tk.Scale(
+                    row, from_=vmin, to=vmax, resolution=step, orient=tk.HORIZONTAL,
+                    length=220, showvalue=False, label=label, bd=0,
+                    highlightthickness=0,
+                    command=lambda v, k=key: self._on_cal_slide(k, v))
+                scale.set(val)
+                scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                ttk.Label(row, textvariable=var, width=7, anchor='e').pack(
+                    side=tk.LEFT, padx=(2, 0))
+                self.cal_scales[key] = (scale, var, is_int)
+        self._cal_applying = False
+
+        cal_row = ttk.Frame(cal_box)
+        cal_row.pack(fill=tk.X, pady=(3, 0))
+        ttk.Button(cal_row, text='恢复矫正默认',
+                   command=self._restore_cal_defaults).pack(side=tk.LEFT)
+        ttk.Label(cal_box, textvariable=self.cal_status, foreground='#2e7d32',
                   wraplength=310).pack(anchor='w')
 
         # ---------- 舵机角度（夹爪 / 载物盘） ----------
@@ -1828,6 +2176,7 @@ class App:
         self.tune[key] = fv
         if getattr(self, '_tune_applying', False):
             return
+        self._tune_dirty.add(key)
         self._tune_pending[key] = fv
         if self._tune_after is None:
             self._tune_after = self.root.after(60, self._flush_tune)
@@ -1866,6 +2215,41 @@ class App:
         self.tune_status.set('已下发全部参数，等待 407 回显…')
         self._save_tune_profile()
 
+    def _apply_robot_tune_profile(self, data: dict):
+        """把 Pi 侧权威存档应用到界面。用户这次拖过的键以本地为准，不覆盖。"""
+        if not isinstance(data, dict):
+            return
+        id2key = {pid: key for key, pid in self._tune_ids.items()}
+        changed = 0
+        self._tune_applying = True
+        try:
+            for param_id, value in data.items():
+                key = id2key.get(int(param_id))
+                if key is None or key in self._tune_dirty:
+                    continue
+                try:
+                    fv = float(value)
+                except (TypeError, ValueError):
+                    continue
+                self.tune[key] = fv
+                changed += 1
+                entry = self._tune_scales.get(key)
+                if entry:
+                    scale, var, is_int = entry
+                    scale.set(fv)
+                    var.set(f'{fv:.0f}' if is_int else f'{fv:g}')
+        finally:
+            self._tune_applying = False
+        if data:
+            # 不管这次有没有覆盖（可能全被 dirty 挡住），都说明 Pi 有存档，
+            # 接下来不需要再拿本机的值去覆盖 Pi。
+            self._tune_from_pi = True
+        if changed:
+            # 本目录的 tune_profile.json 退化为本地缓存：跟着 Pi 的权威值更新，
+            # 万一以后只开 GUI（没跑 f407_bridge）也能沿用上一次的调参。
+            self._save_tune_profile()
+            self.tune_status.set(f'已同步树莓派存档的调参（{changed} 项）')
+
     def _restore_tune_defaults(self):
         self._tune_applying = True
         try:
@@ -1876,6 +2260,8 @@ class App:
                 var.set(f'{default:g}')
         finally:
             self._tune_applying = False
+        # 恢复默认是有意全量覆盖：标成全 dirty，之后收到的旧存档不能把它拽回去。
+        self._tune_dirty.update(self.tune)
         self._send_all_tune()
 
     def _update_tune_ack(self):
@@ -1940,16 +2326,22 @@ class App:
             data = {}
         if not self._track_dirty:
             return
-        data.update({key: self.track_tune[key]
-                     for key in self._track_dirty if key in self.track_tune})
+        patch = {key: self.track_tune[key]
+                 for key in self._track_dirty if key in self.track_tune}
         self._track_dirty.clear()
+        data.update(patch)
         try:
             os.makedirs(os.path.dirname(TRACK_PID_PATH), exist_ok=True)
             with open(TRACK_PID_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            self.track_status.set(
-                '已保存到 vision/config/track_pid.json'
-                '（track_debug 运行中 1 秒内生效，否则下次 color_pick 生效）')
+            if self.node.push_vision_config('track_pid.json', patch):
+                self.track_status.set(
+                    '已保存到 vision/config/track_pid.json，并已同步到树莓派'
+                    '（track_debug 运行中 1 秒内生效，否则下次 color_pick 生效）')
+            else:
+                self.track_status.set(
+                    '已保存到 vision/config/track_pid.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
         except Exception as e:  # noqa: BLE001
             self.track_status.set(f'保存失败：{e}')
 
@@ -2012,15 +2404,22 @@ class App:
             data = {}
         if not self._put_dirty:
             return
-        data.update({key: self.put_tune[key]
-                     for key in self._put_dirty if key in self.put_tune})
+        patch = {key: self.put_tune[key]
+                 for key in self._put_dirty if key in self.put_tune}
         self._put_dirty.clear()
+        data.update(patch)
         try:
             os.makedirs(os.path.dirname(PUT_PID_PATH), exist_ok=True)
             with open(PUT_PID_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            self.put_status.set(
-                '已保存到 vision/config/vision_put.json（下次 vision_put 生效）')
+            if self.node.push_vision_config('vision_put.json', patch):
+                self.put_status.set(
+                    '已保存到 vision/config/vision_put.json，并已同步到树莓派'
+                    '（下次 vision_put 生效）')
+            else:
+                self.put_status.set(
+                    '已保存到 vision/config/vision_put.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
         except Exception as e:  # noqa: BLE001
             self.put_status.set(f'保存失败：{e}')
 
@@ -2039,6 +2438,137 @@ class App:
         # 恢复默认是有意全量覆盖，标成全 dirty 再存。
         self._put_dirty.update(self.put_tune)
         self._save_put_profile()
+
+    # ---------- 视觉矫正参数（calibrate 用，直接读写 JSON） ----------
+
+    def _on_cal_slide(self, key, value):
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            return
+        entry = self.cal_scales.get(key)
+        if entry:
+            scale, var, is_int = entry
+            var.set(f'{fv:.0f}' if is_int else f'{fv:g}')
+        self.cal_tune[key] = fv
+        if getattr(self, '_cal_applying', False):
+            return
+        self._cal_dirty.add(key)
+        if self._cal_after is not None:
+            try:
+                self.root.after_cancel(self._cal_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._cal_after = self.root.after(150, self._save_cal_profile)
+
+    def _load_cal_profile(self):
+        """读 vision/config/calibrate.json（calibrate 实际用的对位参数）。"""
+        try:
+            with open(CAL_PID_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            for key in self.cal_tune:
+                if key in data:
+                    self.cal_tune[key] = float(data[key])
+        except Exception:  # noqa: BLE001 - 文件不存在是正常情况
+            pass
+
+    def _save_cal_profile(self):
+        """只把这次拖过的键写回 JSON；文件里其它键（注释、align_yaw_deg）原样保留。"""
+        self._cal_after = None
+        try:
+            with open(CAL_PID_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:  # noqa: BLE001
+            data = {}
+        if not self._cal_dirty:
+            return
+        patch = {key: self.cal_tune[key]
+                 for key in self._cal_dirty if key in self.cal_tune}
+        self._cal_dirty.clear()
+        data.update(patch)
+        try:
+            os.makedirs(os.path.dirname(CAL_PID_PATH), exist_ok=True)
+            with open(CAL_PID_PATH, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            if self.node.push_vision_config('calibrate.json', patch):
+                self.cal_status.set(
+                    '已保存到 vision/config/calibrate.json，并已同步到树莓派'
+                    '（下次 calibrate 生效）')
+            else:
+                self.cal_status.set(
+                    '已保存到 vision/config/calibrate.json'
+                    '（没发现 vision_node：只保存在本机，确认 run_car.sh 在跑）')
+        except Exception as e:  # noqa: BLE001
+            self.cal_status.set(f'保存失败：{e}')
+
+    def _restore_cal_defaults(self):
+        self._cal_applying = True
+        try:
+            for key, _label, _lo, _hi, _step, default, _is_int in CAL_PARAMS:
+                self.cal_tune[key] = float(default)
+                entry = self.cal_scales.get(key)
+                if entry:
+                    scale, var, _ = entry
+                    scale.set(default)
+                    var.set(f'{default:g}')
+        finally:
+            self._cal_applying = False
+        # 恢复默认是有意全量覆盖，标成全 dirty 再存。
+        self._cal_dirty.update(self.cal_tune)
+        self._save_cal_profile()
+
+    # ---------- 视觉参数同步（PC 上位机远程调参） ----------
+
+    # 文件名 -> (tune dict, scales dict, applying flag, dirty set, status var)
+    _VISION_CFG_TARGETS = {
+        'track_pid.json': ('track_tune', 'track_scales', '_track_applying',
+                           '_track_dirty', 'track_status'),
+        'vision_put.json': ('put_tune', 'put_scales', '_put_applying',
+                            '_put_dirty', 'put_status'),
+        'calibrate.json': ('cal_tune', 'cal_scales', '_cal_applying',
+                           '_cal_dirty', 'cal_status'),
+    }
+
+    def _apply_robot_vision_config(self, name, data):
+        """把 vision_node 回传的 Pi 端真实参数应用到界面。
+
+        只覆盖用户这次没有拖过的键：拖过的键以本地为准（补丁马上发给 Pi）。
+        """
+        target = self._VISION_CFG_TARGETS.get(name)
+        if not target or not isinstance(data, dict):
+            return
+        tune_attr, scales_attr, flag_attr, dirty_attr, status_attr = target
+        tune = getattr(self, tune_attr, None)
+        scales = getattr(self, scales_attr, {})
+        dirty = getattr(self, dirty_attr, set())
+        if not tune:
+            return
+        applying = getattr(self, flag_attr, False)
+        setattr(self, flag_attr, True)
+        changed = 0
+        try:
+            for key, value in data.items():
+                if key not in tune or key in dirty:
+                    continue
+                try:
+                    fv = float(value)
+                except (TypeError, ValueError):
+                    continue
+                tune[key] = fv
+                changed += 1
+                entry = scales.get(key)
+                if entry:
+                    scale, var, is_int = entry
+                    scale.set(fv)
+                    var.set(f'{fv:.0f}' if is_int else f'{fv:g}')
+        finally:
+            setattr(self, flag_attr, applying)
+        if changed:
+            status = getattr(self, status_attr, None)
+            if status is not None:
+                status.set(
+                    f'已同步树莓派正在用的 {name}（{changed} 项）；'
+                    '拖滑杆会直接写回树莓派')
 
     # ---------- 舵机角度（夹爪 / 载物盘） ----------
 
@@ -3696,12 +4226,15 @@ class App:
 
     def _planner_missing(self):
         """motion_planner 没起来（/motion_load 无订阅者）时给个明确的提示。"""
-        self._set_status('motion_planner 没在运行：/motion_load 没有订阅者，指令没人执行')
+        self._set_status('没发现 motion_planner：/motion_load 没有订阅者，指令已发出但可能没人执行')
         messagebox.showerror(
-            'motion_planner 没在运行',
-            '/motion_load 没有订阅者，指令发出去没人执行。\n\n'
-            '先在另一个终端跑 scripts/run_car.sh，看到终端里出现\n'
-            '"状态机就绪，等待 /motion_load 下发指令序列" 再点导航。')
+            '没发现 /motion_load 的订阅者',
+            '等了 3 秒也没看到 motion_planner 在听 /motion_load。\n'
+            '指令已经照发（万一只是发现慢半拍，车还是会动）。\n\n'
+            '如果车确实没反应，先在树莓派上跑 scripts/run_car.sh，\n'
+            '看到终端里出现“状态机就绪，等待 /motion_load 下发指令序列”再点导航。\n\n'
+            '还不行就检查两边网络：上位机启动时要带上树莓派 IP，例如\n'
+            'bash scripts/run_gui_pc.sh 10.23.113.193')
 
     def navigate_plan(self):
         if not self.plan or not self.plan.get('path_world'):
@@ -4332,8 +4865,9 @@ class App:
         默认（face 不写）：机械臂侧朝工位外法线 —— 机械臂在车头逆时针 90°
         （车体 +y，车左），所以车头 = 外法线 − 90°：
             外法线   0°(东) → 车头 270°(南) → 车左朝东 ✓
-        例外：face="scan"（扫码区）—— 扫码模块在机械臂对侧（车右），要让车右
-        朝工位，车头 = 外法线 + 90°，正好和默认差 180°。
+        例外：face="scan"（需要扫码模块侧朝工位时）—— 扫码模块在机械臂对侧（车右），
+        要让车右朝工位，车头 = 外法线 + 90°，正好和默认差 180°。
+        扫码区目前用默认 arm（云台侧朝工位），见 field.json 的 work_zones。
 
         xy 不是 work_zones 的 approach 点（或就在场心）就返回 None，不加朝向约束。
         """
@@ -4627,7 +5161,19 @@ class App:
 
     def _update_labels(self):
         o = self.node.odom
-        if o:
+        # 断连看门狗：/odom 是 50Hz 发的，超过 1 秒没新消息就认为树莓派掉了
+        # （断电 / 掉线 / 串口断）。不加这个判断的话，界面会一直停在上一个坐标，
+        # 看着像还连着，其实数据早就不动了。
+        t = getattr(self.node, 'odom_t', 0.0)
+        age = (time.monotonic() - t) if t else None
+        disconnected = (o is not None and age is not None and age > 1.0)
+
+        if disconnected:
+            self.pose_var.set(
+                f'⚠ 里程计断连 {age:.1f}s：树莓派断电 / 掉线 / 串口断？'
+                f'    最后收到 x={o[0]:+.3f}m y={o[1]:+.3f}m '
+                f'θ={math.degrees(o[2]):+.1f}°（这是旧数据，别当现在的位姿用）')
+        elif o:
             # 第一次收到里程计、且车还在起点附近（|x|,|y| < 0.2m）→ 自动锁存
             # 里程计 yaw。JY901S 上电 yaw 不一定是 0，这一步不能省。
             if self.odom_start[2] is None and abs(o[0]) < 0.20 and abs(o[1]) < 0.20:
@@ -4651,6 +5197,9 @@ class App:
             self.pose_var.set('当前位姿: 未收到 /odom（检查 run_car.sh / 串口）')
 
         st = f'状态机: {self.node.motion_state or "—"}'
+        if disconnected:
+            # 状态栏也挂个明显的红字提示，免得只盯着下面那行位姿
+            st = '⚠ 树莓派断连（1 秒以上没收到 /odom）    ' + st
         if getattr(self.node, 'task_raw', ''):
             st += f'    任务码: {self.node.task_raw}'
         if self.node.robot_status:
@@ -4688,12 +5237,35 @@ class App:
             self._apply_odom_shift(*shift)
         self._sample_wave()
         self._update_tune_ack()
+        # PC 上位机远程调参：消费 vision_node 广播的 Pi 端真实参数
+        cfgs = getattr(self.node, 'vision_configs', None)
+        if cfgs:
+            while True:
+                try:
+                    _name, _data = cfgs.popitem()
+                except KeyError:
+                    break
+                self._apply_robot_vision_config(_name, _data)
         if hasattr(self, 'gimbal_limit_vars'):
             self._sync_gimbal_limits()
-        # 407 刚上电 / 刚重连：把界面上的参数整套重发，避免 407 静默回默认值
+        # 调参：优先用 Pi 的权威存档（f407_bridge 每次上线会自动重放，界面同步成
+        # 同一份）。只有 Pi 迟迟没有存档（首次部署 / 还没存过）时，才把本机这套
+        # 值推上去，避免一台新 PC 拿默认值把 Pi 调好的参数覆盖掉。
+        prof = getattr(self.node, 'tune_profile', None)
+        if prof is not None:
+            self.node.tune_profile = None
+            self._apply_robot_tune_profile(prof)
         online = bool(self.node.online)
         if online and not self._tune_was_online:
+            self._tune_online_since = time.monotonic()
+        if not online:
+            self._tune_online_since = None
+        if (online and not self._tune_from_pi
+                and self._tune_online_since is not None
+                and time.monotonic() - self._tune_online_since > 2.5):
+            # 等 2.5s 还不见 Pi 存档：本机有就用本机的（顺带让 Pi 从此存一份）。
             self._send_all_tune()
+            self._tune_online_since = None
         self._tune_was_online = online
         if got or self._need_redraw:
             self._redraw()
@@ -4846,6 +5418,18 @@ def main():
             root.destroy()
 
     root.protocol('WM_DELETE_WINDOW', on_close)
+
+    # 收到 SIGTERM/SIGINT 时真的退出。
+    # rclpy.init() 会自己装信号处理，但它靠 spin 里检查标志位才生效；这个程序的
+    # spin 跑在独立线程里，结果 kill / timeout 都杀不掉，留下一份还在发
+    # /motion_load 的幽灵进程，下次再启动就变成两个发布者。
+    # 这里改成：收到信号就排一个"关窗"任务回 Tk 主线程，走正常的 on_close 流程。
+    def _on_signal(signum, frame):
+        root.after(0, on_close)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(_sig, _on_signal)
+
     root.mainloop()
 
 

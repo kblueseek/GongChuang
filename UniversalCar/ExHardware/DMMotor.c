@@ -174,6 +174,12 @@ void DMMotor_Output(DMMotor_t* motor)
    累加出连续角度。云台位置环、限位判断都按连续角度做。 */
 static void DM_UpdatePosition(DMMotor_t* motor, float rawRadian)
 {
+    /* 第一帧是绝对角度，不能拿初始化的 0 当作上一帧展开。 */
+    if (!motor->PositionValid) {
+        motor->LastRawRadian = rawRadian;
+        motor->Position.RadianUnwrapped = rawRadian;
+        motor->PositionValid = 1;
+    }
     float delta = rawRadian - motor->LastRawRadian;
     float span  = motor->P_Max - motor->P_Min;
 
@@ -185,6 +191,7 @@ static void DM_UpdatePosition(DMMotor_t* motor, float rawRadian)
 
     motor->Position.Radian = motor->Position.RadianUnwrapped;
     motor->Position.Degree = motor->Position.Radian * 57.2957795f;
+    motor->Position.DegreeUnwrapped = motor->Position.Degree;
 }
 
 void DMMotor_RxCallback(uint32_t stdId, uint8_t* data, uint8_t len)
@@ -192,24 +199,16 @@ void DMMotor_RxCallback(uint32_t stdId, uint8_t* data, uint8_t len)
     DMMotor_t* motor = NULL;
     uint8_t idNibble;
 
-    if (data == NULL || len < 6)
+    if (data == NULL || len != 8)
         return;
 
     idNibble = data[0] & 0x0F;
 
-    /* 先按 Master ID + 低 4 位电机 ID 精确匹配，找不到再退化成只认 Master ID */
+    /* Master ID 与载荷电机 ID 必须同时匹配，避免串入其他标准帧。 */
     for (uint8_t i = 0; i < s_DMCount; i++) {
-        if (s_DMList[i]->MasterId == stdId && s_DMList[i]->CanId == idNibble) {
+        if (s_DMList[i]->MasterId == stdId && (s_DMList[i]->CanId & 0x0F) == idNibble) {
             motor = s_DMList[i];
             break;
-        }
-    }
-    if (motor == NULL) {
-        for (uint8_t i = 0; i < s_DMCount; i++) {
-            if (s_DMList[i]->MasterId == stdId) {
-                motor = s_DMList[i];
-                break;
-            }
         }
     }
     if (motor == NULL)

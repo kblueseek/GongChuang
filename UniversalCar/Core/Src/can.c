@@ -41,7 +41,7 @@ void MX_CAN1_Init(void)
   /* 位时序：APB1 = 42MHz（HCLK 168 / 4）
        42MHz / 3 / (1 + 11 + 2) = 1 Mbps，采样点 (1+11)/14 = 85.7%
      原来是 42/7/12 = 500K、采样点 83.3%。
-     ⚠ 7 个 ZDT 电机的 CAN 速率也必须改成 1M（参数码 09），否则一个节点
+     ⚠ 6 个 ZDT 和达妙 yaw 的 CAN 速率也必须改成 1M（参数码 09），否则一个节点
        波特率不对就会持续发错误帧，把整条总线拖垮。
      顺带：800K 在 42MHz 上除不尽（42/(5*800k)=10.5 个 TQ），别试那个档；
      收发器 VP230 的规格上限就是 1 Mbps，没有余量，线要短、两端 120Ω。 */
@@ -133,6 +133,8 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef* hcan)
     CAN_RxHeaderTypeDef RxMessage;
     uint8_t Data[8];
     if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &RxMessage, Data) != HAL_OK)
+        return;
+    if (RxMessage.RTR != CAN_RTR_DATA)
         return;
 
     /* 按帧类型分流：张大头用扩展帧（29 位 ID），达妙用标准帧（11 位 ID）。

@@ -226,6 +226,12 @@ static void Gimbal_SetAxisSpeed(uint8_t i, float degPerSec)
         if (delta > step)       delta = step;
         else if (delta < -step) delta = -step;
         s_YawCmdDps += delta;
+        /* 斜坡可能仍残留向外的速度，软限位必须约束实际下发值。
+           到限位时立即清零；往行程内退回仍按斜坡启动。 */
+        float actualDir = s_YawCmdDps * s_CmdSign[i];
+        if ((actualDir > 0.0f && rel >= s_MaxDeg[i] - stopBand) ||
+            (actualDir < 0.0f && rel <= s_MinDeg[i] + stopBand))
+            s_YawCmdDps = 0.0f;
         degPerSec = s_YawCmdDps;
     }
 #endif

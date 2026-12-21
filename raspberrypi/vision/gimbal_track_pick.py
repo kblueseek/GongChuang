@@ -35,7 +35,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import os
 import select
 import sys
 import threading
@@ -51,6 +53,21 @@ sys.path.insert(0, str(HERE))          # 颜色标定 等同目录模块
 from 颜色标定 import load_color_config  # noqa: E402
 
 COLOR_NAMES = {1: '红', 2: '黄', 3: '蓝', 4: '绿', 5: '黑', 6: '浅蓝'}
+
+# 每次 color_pick / track_debug 的逐帧跟踪数据（覆盖上一次）。
+# 用 scripts/gimbal_pid_analyze.py 离线看波形、调 track_pid.json 的 PID。
+# 设环境变量 TRACK_CSV='' 可关闭。
+_TRACK_CSV = os.environ.get('TRACK_CSV', '/tmp/track_last.csv')
+_TRACK_HEADER = (
+    't', 'color', 'debug', 'phase', 'found',
+    'ex', 'ey', 'yaw_vel', 'ext_vel',
+    'gimbal_yaw', 'gimbal_lift', 'gimbal_ext', 'dt',
+    'kp_yaw', 'ki_yaw', 'kd_yaw', 'kp_ext', 'ki_ext', 'kd_ext', 'deadband',
+)
+
+
+def _csv_fmt(value):
+    return '' if value is None else f'{float(value):.3f}'
 
 
 class PID:
@@ -101,7 +118,7 @@ class PID:
 
 
 def build_undistort_maps(width: int, height: int):
-    """与 vision/main.py / ring_fix 同一套：camera_processing.json + 标定 yaml。"""
+    """与 vision/main.py / vision_put_align 同一套：camera_processing.json + 标定 yaml。"""
     import cv2
     proc = json.loads((HERE / 'config' / 'camera_processing.json').read_text(encoding='utf-8'))
     if not proc.get('undistort_enabled'):
@@ -396,7 +413,8 @@ def _prepare_frame_ctx(args) -> dict:
 
 
 def track_color(camera, node, args, color_doc, ctx, color,
-                debug: bool = False, should_stop=None) -> dict:
+                debug: bool = False, should_stop=None,
+                preview=None) -> dict:
     """跟随一种颜色直到对中，返回结果 dict（就是原来 main 里的那套循环）。
 
     每次调用都用全新的 PID / 静止判定状态，所以常驻模式里连续 pick 多种颜色
@@ -431,6 +449,37 @@ def track_color(camera, node, args, color_doc, ctx, color,
     next_log = time.monotonic() + 1.0    # 调试模式：下次往日志打状态的时刻
     result = {'ok': False, 'reason': 'timeout'}
 
+    # 逐帧 CSV（调 PID 用；写失败不影响跟踪）
+    csv_file = None
+    csv_writer = None
+    if _TRACK_CSV:
+        try:
+            csv_file = open(_TRACK_CSV, 'w', newline='', encoding='utf-8')
+            csv_writer = csv.writer(csv_file)
+            csv_writer.writerow(_TRACK_HEADER)
+            csv_file.flush()
+        except OSError:
+            csv_file = None
+            csv_writer = None
+
+    def _log_track(now, ex, ey, yaw_vel, ext_vel, dt):
+        if csv_writer is None:
+            return
+        g = node._gimbal if node._gimbal_ok else (None, None, None)
+        try:
+            csv_writer.writerow((
+                f'{now - started:.4f}', args.color, int(bool(debug)), phase,
+                int(bool(found)), f'{ex:.2f}', f'{ey:.2f}',
+                f'{yaw_vel:.2f}', f'{ext_vel:.2f}',
+                _csv_fmt(g[0]), _csv_fmt(g[1]), _csv_fmt(g[2]), f'{dt:.4f}',
+                f'{pid_yaw.kp:.4f}', f'{pid_yaw.ki:.4f}', f'{pid_yaw.kd:.4f}',
+                f'{pid_extend.kp:.4f}', f'{pid_extend.ki:.4f}',
+                f'{pid_extend.kd:.4f}', f'{args.deadband_px:.1f}',
+            ))
+            csv_file.flush()
+        except OSError:
+            pass
+
     def _is_still(now):
         '''最近 still_time 秒内质心抖动 <= still_px = 物料没动。'''
         if args.still_time <= 0.0:
@@ -446,11 +495,17 @@ def track_color(camera, node, args, color_doc, ctx, color,
     try:
         while time.monotonic() - started < args.timeout:
             rclpy.spin_once(node, timeout_sec=0.0)
-            if debug:
-                if should_stop is not None and should_stop():
+            # 统一节点里 stop 是"取消当前业务"；旧的一次性调用没传 should_stop，
+            # 行为不变。debug 模式沿用原来的 reason，方便上位机区分。
+            if should_stop is not None and should_stop():
+                if debug:
                     result = {'ok': True, 'color': args.color,
                               'debug': True, 'reason': 'stopped'}
-                    break
+                else:
+                    result = {'ok': False, 'color': args.color,
+                              'reason': 'stopped'}
+                break
+            if debug:
                 if time.monotonic() >= next_cfg:
                     # 上位机拖完滑块后 1 秒内生效，不用重跑序列
                     next_cfg = time.monotonic() + 1.0
@@ -537,6 +592,7 @@ def track_color(camera, node, args, color_doc, ctx, color,
                                   # 是"真的对中"还是"卡在死区边上"。
                                   'ex_px': round(ex, 2), 'ey_px': round(ey, 2)}
                         print(f'[gimbal_track_pick] 对准收工：{status}', flush=True)
+                        _log_track(now, ex, ey, yaw_vel, ext_vel, dt)
                         break
             else:
                 stable = 0
@@ -568,6 +624,7 @@ def track_color(camera, node, args, color_doc, ctx, color,
             # 每帧都发速度：跟踪时发 PID 输出，等停/丢目标/死区时发 0，
             # 既保证 F407 速度环 300ms 超时不会停得一顿一顿，也保证收工瞬间立即停住。
             node.send_gimbal_vel(yaw_vel, 0.0, ext_vel)
+            _log_track(now, ex, ey, yaw_vel, ext_vel, dt)
 
             if debug and time.monotonic() >= next_log:
                 # 每秒往 ROS 日志打一行，方便不开窗口也能看出参数有没有生效
@@ -577,7 +634,9 @@ def track_color(camera, node, args, color_doc, ctx, color,
                       f'max={args.max_yaw_deg_s:.0f}/{args.max_extend_deg_s:.0f}',
                       flush=True)
 
-            if not args.headless:
+            # 有浏览器在看推流时也要画框；没桌面、没人看时连画都不画。
+            want_preview = preview is not None and preview.active()
+            if want_preview or not args.headless:
                 cv2.drawMarker(frame, (int(cx_target), int(cy_target)),
                                (255, 255, 255), cv2.MARKER_CROSS, 30, 1)
                 cv2.line(frame, (0, roi_y), (frame_w, roi_y), (120, 120, 255), 1)
@@ -595,13 +654,27 @@ def track_color(camera, node, args, color_doc, ctx, color,
                                 f'ext={node._gimbal[2]:+.1f}',
                                 (16, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
                                 (220, 220, 220), 1, cv2.LINE_AA)
-                cv2.imshow('gimbal_track_pick', frame)
-                if cv2.waitKey(1) & 0xFF in (27, ord('q')):
-                    result = {'ok': False, 'reason': 'user quit'}
-                    break
+                if want_preview:
+                    preview(frame)
+                if not args.headless:
+                    cv2.imshow('gimbal_track_pick', frame)
+                    if cv2.waitKey(1) & 0xFF in (27, ord('q')):
+                        result = {'ok': False, 'reason': 'user quit'}
+                        break
     finally:
         # 收工/异常退出：发一帧零速，云台立刻停住，别带着最后一拍速度漂。
         node.send_gimbal_vel(0.0, 0.0, 0.0)
+        if csv_file is not None:
+            try:
+                csv_file.flush()
+                csv_file.close()
+            except OSError:
+                pass
+        # 预览窗口也要收掉：业务结束后没人再调 imshow/waitKey，窗口留着
+        # 会被系统判定"无响应"，下一次业务切窗口时就会卡死。
+        if not args.headless:
+            cv2.destroyAllWindows()
+            cv2.waitKey(1)
 
     return result
 
@@ -1458,7 +1531,7 @@ def _run_server(args, camera, node, color_doc, ctx) -> int:
     return 0
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='云台跟随颜色物料（color_pick 视觉端）')
     parser.add_argument('--color', type=int, default=None,
                         help='颜色编号 1~6（--server 模式下由 stdin 下发，可不填）')
@@ -1571,6 +1644,21 @@ def main() -> int:
     parser.add_argument('--calib-no-dialog', action='store_true',
                         help='每组结束不弹确认框（改成等画面里物料被挪走再自动继续）')
 
+    return parser
+
+
+def build_args(argv=None):
+    """给别的程序（vision_node）复用同一套默认参数。
+
+    不打开摄像头、不初始化 ROS，只把命令行默认值和 track_pid.json 合并好。
+    """
+    parser = build_parser()
+    args = parser.parse_args(argv if argv is not None else [])
+    return _apply_track_config(args, HERE)
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
     args = _apply_track_config(args, HERE)   # 上位机可改 config/track_pid.json 调 PID/方向/旋转
 

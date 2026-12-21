@@ -75,6 +75,7 @@ typedef struct
 
     /* 多圈展开用的上一次原始角度 */
     float LastRawRadian;
+    uint8_t PositionValid;  /* 首帧绝对角度已锁存 */
 } DMMotor_t;
 
 /// @brief 注册并初始化一台达妙电机（CanId = 电机 ID，MasterId = 回传 ID）
@@ -100,7 +101,7 @@ void DMMotor_SetSpeed(DMMotor_t* motor, float radPerSec);
 /// @brief 位置目标（kp>0 时才是真正的阻抗/位置控制）
 void DMMotor_SetTarget(DMMotor_t* motor, float rad, float radPerSec, float torqueFF);
 
-/// @brief 组一帧 MIT 控制报文并发出去。每拍（5ms）调一次，停发电机就没力矩
+/// @brief 组一帧 MIT 控制报文并发出去。每拍（5ms）调一次；驱动器通信超时行为需按实物配置验证
 void DMMotor_Output(DMMotor_t* motor);
 
 /* ============ 接收解析（由 can.c 的标准帧分支调用） ============ */
