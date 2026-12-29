@@ -34,8 +34,8 @@
 
 和三处代码严格一致，别另立一套：
 
-  · 场地系（field.json / mapping.py）：原点场心，+x 向右，+y 向上，
-    角度逆时针为正，单位 mm / 度
+  · 场地系（field.json / mapping.py）：原点在启停区1 方块右上角，
+    +x 向左、+y 向下，角度逆时针为正，单位 mm / 度
   · 车体位姿：车头 = 车体 +x，角度 = 场地系里的朝向（度）
   · 雷达设备角：D6 顺时针为正，mapping.FieldModel.angle_sign = -1 负责翻成
     数学角。世界方位角 = 雷达yaw + angle_sign × 设备角
@@ -68,9 +68,9 @@ def prefer_sign(robot_x: float, robot_y: float, lidar_yaw_deg: float,
                 target_x: float = 0.0, target_y: float = 0.0) -> float:
     """选一个让雷达轴朝场心转的方向：+1 逆时针，-1 顺时针。
 
-    启停区1（雷达 yaw=180，场心在 225°）→ +1；启停区2 → -1。
+    启停区1（雷达 yaw=0，场心在 45° 方向）→ +1；启停区2 → -1。
     方向选反的表现不是"扫得慢"，而是**覆盖率一点不涨**（车往空白的一侧转），
-    所以默认就按场心判，别让人手猜。
+    所以默认就按场心判，别让人手猜。调用方应传新的场心 (W/2, H/2)。
     """
     bearing = math.degrees(math.atan2(target_y - robot_y, target_x - robot_x))
     return 1.0 if wrap_deg(bearing - lidar_yaw_deg) >= 0.0 else -1.0
@@ -112,8 +112,13 @@ def sweep_radius(robot_size_mm: float) -> float:
 
 def clearance_mm(field_hw: float, field_hh: float,
                  robot_x: float, robot_y: float) -> float:
-    """车中心到最近一面墙的距离（mm，方形场地，返回负值表示已越界）。"""
-    return min(field_hw - abs(robot_x), field_hh - abs(robot_y))
+    """车中心到最近一面墙的距离（mm，方形场地，返回负值表示已越界）。
+
+    新坐标系原点在场地角上，场心是 (field_hw, field_hh)，所以到墙距离是
+    min(x, W-x, y, H-y) = min(hw - |x-hw|, hh - |y-hh|)。
+    """
+    return min(field_hw - abs(robot_x - field_hw),
+               field_hh - abs(robot_y - field_hh))
 
 
 def lidar_pose(robot_x: float, robot_y: float, robot_yaw_deg: float,

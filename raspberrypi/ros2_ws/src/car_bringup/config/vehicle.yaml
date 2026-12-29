@@ -175,3 +175,14 @@ status_display:
     # OLED 状态屏分辨率（160x80 的屏改成 160 / 80）
     width: 128
     height: 64
+
+d6_lidar:
+  ros__parameters:
+    port: /dev/ttyUSB0
+    baud: 230400
+    topic: /d6/scan_raw
+    frame_id: d6_laser_dev
+    bins: 400
+    range_min_m: 0.12
+    range_max_m: 8.0
+    scan_time_s: 0.1
