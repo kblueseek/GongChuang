@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>装配体 3B · 云台限位规划</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1e3449;font:14px/1.55 "Microsoft YaHei",sans-serif;background:#edf2f6}header,nav,.row,.actions{display:flex;align-items:center;gap:10px}header{height:68px;padding:0 24px;background:#132b40;color:white}header button{color:#132b40}header b{font-size:18px}header small{color:#abc4d7}header em{font:700 15px monospace;color:#5de2cb;border:1px solid #397067;border-radius:6px;padding:5px 8px}button,select,input{font:inherit;color:inherit;border:1px solid #cfdae3;border-radius:7px;padding:7px 10px;background:white}button,select,input[type=range],input[type=checkbox]{cursor:pointer}button:hover{border-color:#008875;color:#008875}button.primary,nav button.active{background:#087d70;color:white;border-color:#087d70}main{display:grid;grid-template-columns:1fr 388px;height:calc(100dvh - 68px)}article{position:relative;min-width:0;overflow:hidden;background:radial-gradient(#fff,#e3ebf1)}canvas{display:block;touch-action:none}aside{background:white;border-left:1px solid #d6e0e8;padding:20px;overflow:auto}nav{gap:4px;padding:4px;border-radius:10px;background:#edf2f6;margin-bottom:18px}nav button{flex:1;background:none;border:none}.row{justify-content:space-between}.actions{flex-wrap:wrap}small,p,.hint{font-size:12px;color:#63778b}h3{font-size:15px;margin:16px 0 8px}.overlay{position:absolute;left:20px;top:18px;right:20px;pointer-events:none}.overlay button{pointer-events:auto}.status{padding:13px 15px;border-radius:10px;background:#e6f6ef;color:#066654}.status.bad{background:#fff0e9;color:#ab3a19}.status strong{font-size:17px}.status div{font-size:12px;margin-top:4px}.axis{padding:16px 0;border-bottom:1px solid #e3e9ef}.axis input[type=number]{width:100px;font:16px monospace;text-align:right}.axis b{font-size:15px}input[type=range]{padding:0;margin:13px 0 3px;width:100%;accent-color:#088575}.field{display:grid;gap:5px;margin:6px 0;grid-auto-flow:column;grid-auto-columns:1fr}.field input{width:100%;min-width:0;padding:6px}select{max-width:100%;width:100%}.legend{position:absolute;bottom:18px;left:18px;background:#ffffffdc;padding:10px 14px;border-radius:9px;font-size:12px}.legend span{margin-right:12px}.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}.note{color:#90511a;background:#fff4dc;padding:10px 12px;border-radius:7px;font-size:12px;margin:15px 0}.push{margin-left:auto}#msg{color:#be4b22;font-size:13px}#loading{position:absolute;top:48%;left:35%}label{display:inline-flex;gap:4px;align-items:center}input{accent-color:#087d70}summary{cursor:pointer;margin-top:14px}#chart{display:flex;height:9px;margin:9px 0;border-radius:4px;overflow:hidden}#chart i{flex:1}hr{border:none;border-top:1px solid #e2e9ef;margin:16px 0}
+@media(max-width:850px){main{display:block;height:auto}article{height:55dvh}aside{overflow:visible}header{padding:0 10px}header b{font-size:15px}header small,.legend small{display:none}.overlay{left:8px;top:8px}.legend{left:6px;bottom:6px;padding:5px}.legend span{margin-right:6px}button{padding:6px}}
+#payloadRow{padding:10px 0;border-bottom:1px solid #dbe4eb}
+#payloadRow label{font-weight:bold;cursor:pointer}
+#holding{appearance:none;width:38px;height:22px;background:#b0bdcb;border:0;border-radius:14px;padding:3px;margin:0 4px 0 0}
+#holding:checked{background:#087d70}
+#holding:before{display:block;content:"";width:16px;height:16px;border-radius:50%;background:white}
+#holding:checked:before{transform:translateX(16px)}
+#payloadStatus{color:#526478;font-size:12px}
+#brake label{min-width:0;font-size:13px;font-weight:600}
+#brake input[aria-invalid=true]{border-color:#c9441d;background:#fff4eb}
+#exportStatus:not(:empty){margin:10px 0;padding:10px;border-radius:8px;background:#fff1e9;color:#a83514;overflow-wrap:anywhere}
+#exportStatus.ready:not(:empty){background:#e4f6ef;color:#006558}
+#exportStatus a{color:inherit;text-decoration:underline;font-weight:600}
+</style>
+<header><em>3B</em><b>整车云台限位规划</b><small>离线仿真 · STM32F407</small><button class="push" id="load">导入</button><button id="save">导出方案</button><input type="file" accept=".json" id="file" hidden></header>
+<main><article id="view"><div id="loading">正在载入3B 装配…</div>
+<div class="overlay row"><div class="actions"><button data-view="0">等轴</button><button data-view="1">俯视</button><button data-view="2">侧视</button><button data-view="3">沿臂</button><button data-view="4">夹爪</button><button data-view="6">夹指侧视</button><button data-view="5">底盘与悬挂</button></div><button id="show">包围盒</button></div>
+<div class="legend" id="boardInfo" hidden>
+<div class="actions"><b>底盘</b><button data-plate="drive">轮组</button><button data-plate="tray">物料转盘</button><button data-plate="rear">后悬挂</button><button data-plate="both">双层</button><button data-plate="upper">上板 4 mm</button><button data-plate="lower">下板 5 mm</button><button data-plate="pair">并排俯视</button></div>
+<div class="hint" id="boardHint">主板净距 50 mm · 仍按整车检测</div></div>
+<div class="legend" id="legend"><div id="colors"></div><small>左键旋转 · 滚轮缩放 · 右键平移　/　单位 mm</small></div></article>
+<aside><nav><button class="active">三轴联动</button><button>零点标定</button><button>碰撞模型</button></nav>
+<div class="status" id="status"><div class="row"><strong id="state"></strong><b id="gap"></b></div><div id="pair"></div></div><div id="msg"></div>
+<div id="payloadRow" class="row"><label><input type="checkbox" role="switch" id="holding">夹持物料</label><span id="payloadStatus"></span></div>
+<section><p>输入相对上电位的电机角度。下方显示模型角度和相对 CAD 的位移。</p><div id="axes"></div>
+<div class="row" style="margin-top:16px"><label><input id="lock" type="checkbox" checked>阻止越界</label><button id="zero">回上电位</button><button id="cad">CAD 姿态</button></div>
+<h3>当前高度与伸长下的 Yaw 姿态</h3><div id="chart"></div><div class="row"><small id="min"></small><small>绿色可行 · 红色受阻</small><small id="max"></small></div>
+<details><summary>同时指定三轴目标</summary><p>按 Yaw、升降、伸缩输入相对电机角度 °</p><div id="target" class="field"></div><button id="go" class="primary">检查并移动</button></details>
+</section><section hidden id="cal"></section>
+<section hidden><h3>分层碰撞检测</h3><b id="detailCount"></b><p>车体用固定坐标，运动件用旋转架局部坐标。X 沿伸出方向，Z 向上。原装部件按 CAD 轮廓细分。修改某个大盒后，该部件按整个大盒检测，其他部件保留细分。安装接触区不检查旋转架，请将新增车身障碍设为「车身」。</p><select id="list"></select><div id="editor"></div>
+<div class="actions"><button class="primary" id="apply">更新</button><button id="add">新增障碍物</button><button id="remove">删除</button></div>
+<p><label><input id="sweep" type="checkbox">覆盖空转盘旋转整圈</label></p><p>关闭时仅检查 3B 装配角度。开启后按整圈外形保守检测，可能提前拦截。盘中物料需另加障碍物。</p>
+<p><label><input id="hide" type="checkbox">隐藏 CAD 夹爪，仅显示爪包围盒</label></p>
+<details><summary>固件检查参数</summary>
+<p>填写各轴从发出停止指令到完全停稳的最大角度变化，计入反馈和通信延迟。按最大负载和速度双向实测，填正数。Yaw 上限为 12°。</p>
+<div id="brake" class="field"></div>
+<p>导出沿用当前夹持和转盘状态。搬运时请开启「夹持物料」。<a href="../../docs/云台限位规划.md" target="_blank">接入与实测说明</a></p>
+<button id="export">生成固件参数头文件</button>
+<div id="exportStatus" role="status" aria-live="polite"></div>
+</details></section>
+<div class="note">采用装配体 3B 默认姿态。默认按转盘与悬挂静止位置检测，盘内未放料。零点、行程和制动距离需实测。间隙为保守估计，未做实车验证。</div>
+<div class="row"><small>所有改动请导出保存</small><button id="reset">恢复示例</button></div></aside></main>
+<script src="three.min.js"></script><script src="cad.js"></script><script src="material.js"></script><script src="detail.js"></script><script src="plan.js"></script><script src="view.js"></script><script src="app.js"></script></html>

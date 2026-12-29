@@ -41,6 +41,7 @@ typedef struct
     uint8_t Status;     //电机状态标志（bit0 使能 / bit1 到位）
     uint8_t HomeStatus; //回零状态标志（见手册 5.4.4）
 
+    volatile uint32_t LastPositionTick; /* 仅完整 0x36 反馈更新 */
     uint32_t LastOnlineTick;    //最后一次收到反馈的时刻
 } ZdtMotor_t;
 

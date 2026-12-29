@@ -109,6 +109,10 @@ enum
 /* 云台电机总开关：0 = 完全不碰 5/6/7（云台整个没装时用）。
    装好云台后置 1，再按轴单独开关下面的 GIMBAL_YAW_INSTALLED。
    没装的轴一条帧都不发——向空地址发的帧无 ACK，会抬高 TEC、白占 3 个发送邮箱。 */
+/* 三轴空间限位。先从 tools/gimbal 导出实测 GimbalGeometry.h，见 docs/云台限位规划.md。 */
+#ifndef GIMBAL_GEOMETRY_GUARD
+#define GIMBAL_GEOMETRY_GUARD 0
+#endif
 #define GIMBAL_MOTOR_INSTALLED   1
 
 /* Yaw 轴（地址 5）是否已装。三轴现在全部安装，置 1。

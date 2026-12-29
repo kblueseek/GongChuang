@@ -73,6 +73,7 @@ void ZdtMotor_Init(ZdtMotor_t* motor, uint8_t addr)
     motor->Position.RawCount = 0;
     motor->Status = 0;
     motor->HomeStatus = 0;
+    motor->LastPositionTick = 0;
     motor->LastOnlineTick = 0;
 
     if (addr >= 1 && addr <= 7)
@@ -289,7 +290,8 @@ void ZdtCan_RxCallback(uint32_t id, uint8_t* data, uint8_t len)
             int32_t v = (int32_t)((data[2] << 24) | (data[3] << 16) | (data[4] << 8) | data[5]);
             v = data[1] ? -v : v;
             motor->Position.RawCount = v;                  /* 原始整数计数，最高精度 */
-            motor->Position.Real = v * 360.f / 65536.f;    /* 换算成角度 ° */
+            motor->Position.Real = v * 360.f / 65536.f;
+            motor->LastPositionTick = HAL_GetTick();
         }
         break;
     case 0x35:      /* 实时转速：符号(1) + 速度(2B, 整数RPM) */

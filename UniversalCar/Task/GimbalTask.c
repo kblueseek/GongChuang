@@ -319,12 +319,40 @@ static void Gimbal_ApplyTune(void)
 /* 置零：把三个轴此刻的编码器值定义成 0 点。
    不调用电机内部 ZdtCan_SetZero——固件所有坐标都是 (Real - Offset)，
    软件改偏移就够了，也避免动电机内部状态影响速度模式。 */
+#if GIMBAL_GEOMETRY_GUARD
+#if !GIMBAL_YAW_USE_DM || !GIMBAL_YAW_INSTALLED
+#error Geometry guard requires all three axes and DM yaw
+#endif
+#include "GimbalGuard.h"
+static volatile uint8_t s_GuardReferenced;
+
+static int Guard_Fresh(void)
+{
+    if (Gimbal.YawDM.Motor.ErrorFlag || !Gimbal.YawDM.Motor.PositionValid)
+        return 0;
+    for (uint8_t i = 0; i < 3; ++i) {
+        uint32_t stamp = i ? s_Axis[i]->LastPositionTick : Axis_LastOnlineTick(0);
+        if (!stamp || (uint32_t)(HAL_GetTick() - stamp) > 40u)
+            return 0;
+    }
+    return 1;
+}
+#endif
+
 static void Gimbal_ApplyZero(void)
 {
     uint8_t mask = PiCommand.GimbalZeroMask;
     if (!mask)
         return;
     PiCommand.GimbalZeroMask = 0;
+#if GIMBAL_GEOMETRY_GUARD
+    /* First feedback is only a telemetry reference. Require an explicit
+       simultaneous zero at the known fixture with commands disabled. */
+    if (mask != 7 || PiCommand.Enabled || PiCommand.GimbalRelease ||
+        Gimbal.isReleased || !Guard_Fresh())
+        return;
+    s_GuardReferenced = 0;
+#endif
 
     for (uint8_t i = 0; i < 3; i++) {
         if (!(mask & (1u << i)) || !s_AxisInstalled[i])
@@ -344,6 +372,9 @@ static void Gimbal_ApplyZero(void)
         if (s_PosPidReady)
             PID_Clear(&s_PosPid[i]);
     }
+#if GIMBAL_GEOMETRY_GUARD
+    s_GuardReferenced = 1;
+#endif
 }
 
 /* 把新到的角度目标收进位置环；目标先按软限位夹一刀。 */
@@ -456,20 +487,36 @@ void Gimbal_SendAxisSpeedFrames(void)
     if (Gimbal.isReleased)
         return;
 
+#if GIMBAL_GEOMETRY_GUARD
+    /* Shared final gate for velocity and position requests. */
+    float q[3], command[3], direction[3];
+    for (uint8_t i = 0; i < 3; ++i) {
+        command[i] = GimbalTx.Rpm[i];
+        direction[i] = command[i] * s_CmdSign[i];
+    }
+    Gimbal_GetRelDeg(q);
+    if (!Guard_Fresh()) s_GuardReferenced = 0;
+    int allow = s_GuardReferenced && Gimbal.isEnable && Guard_Allows(q, direction);
+#endif
     for (uint8_t i = 0; i < 3; i++) {
         if (!s_AxisInstalled[i] || !GimbalTx.Addr[i])
             continue;
+#if GIMBAL_GEOMETRY_GUARD
+        float rpm = allow ? command[i] : 0.0f;
+#else
+        float rpm = GimbalTx.Rpm[i];
+#endif
 #if GIMBAL_YAW_USE_DM
         if (i == 0) {
             /* 达妙：RPM → rad/s（输出轴），组一帧 MIT 控制发出去。
                位置环还在本任务里做，这里只是"速度源"。 */
             DMMotor_SetSpeed(&Gimbal.YawDM.Motor,
-                             GimbalTx.Rpm[i] * (2.0f * PI / 60.0f));
+                             rpm * (2.0f * PI / 60.0f));
             DMMotor_Output(&Gimbal.YawDM.Motor);
             continue;
         }
 #endif
-        ZdtMotor_SetSpeed(s_Axis[i], GimbalTx.Rpm[i]);
+        ZdtMotor_SetSpeed(s_Axis[i], rpm);
     }
 }
 #else
@@ -557,6 +604,9 @@ void GimbalTask(void const* argument)
            否则速度帧可能把驱动重新使能。退出时把使能流程重置，下一拍立刻重新使能。 */
         if (PiCommand.GimbalRelease)
         {
+#if GIMBAL_GEOMETRY_GUARD
+            s_GuardReferenced = 0;
+#endif
             if (!Gimbal.isReleased) {
                 for (uint8_t i = 0; i < 3; i++)
                     if (s_AxisInstalled[i]) {
@@ -580,7 +630,11 @@ void GimbalTask(void const* argument)
         }
 
         /* ---- 使能判定：单一使能状态 PiCommand.Enabled（松轴期间不使能） ---- */
-        if (PiCommand.Enabled && !Gimbal.isReleased)
+        if (PiCommand.Enabled && !Gimbal.isReleased
+#if GIMBAL_GEOMETRY_GUARD
+            && s_GuardReferenced && Guard_Fresh()
+#endif
+        )
         {
             if (!Gimbal.isEnable || (uint32_t)(now - s_EnableTick) >= GIMBAL_ENABLE_RETRY_MS) {
                 /* 刚使能的那一下额外请求发几帧"解除堵转保护"：堵转保护在电机里是
