@@ -160,7 +160,8 @@ class D6Lidar:
         """
         a0 = (frame[4] | (frame[5] << 8)) / ANGLE_SCALE
         a1 = (frame[6] | (frame[7] << 8)) / ANGLE_SCALE
-        ring = (frame[2] == 0xC9)
+        # M&T bit0=1 是整圈起始包；高 7 位是频率编码，不能只认 0xC9。
+        ring = bool(frame[2] & 0x01)
 
         if n >= 2:
             if a1 < a0:

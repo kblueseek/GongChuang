@@ -19,8 +19,9 @@
    把场地切成 20mm 的小格子，车道格子可走、圆柱周围按车半径加一圈禁区，
    然后跑 A*。
 
-坐标系：原点在场心，+x 向右，+y 向上，单位毫米，角度逆时针为正、单位度。
-（和赛场示意图一致；和机器人坐标系 x 向前 y 向左不同，转换在 app.py 里做。）
+坐标系：原点在启停区1 方块右上角，+x 向左、+y 向下，范围 [0,W]×[0,H] 毫米，
+角度逆时针为正、单位度。视觉上 A1 仍在左下、E5 仍在右上；与旧场心系
+（+x 右、+y 上）正好是 180° 旋转 + 平移，不是镜像。
 """
 
 from __future__ import annotations
@@ -65,14 +66,18 @@ class FieldModel:
         self.W = float(f["width_mm"])
         self.H = float(f["height_mm"])
         self.hw, self.hh = self.W / 2.0, self.H / 2.0
+        # 新坐标系：原点 = 启停区1 方块右上角；+x 向左、+y 向下；
+        # 整个场地范围 [0,W] × [0,H]，单位 mm。
+        self.x_min, self.y_min = 0.0, 0.0
+        self.x_max, self.y_max = self.W, self.H
 
         lane_cfg = cfg["lane"]
         lane_w = float(lane_cfg["width_mm"])
         self.lane_w = lane_w
         # 十字车道 = 竖带 ∪ 横带，贯穿整块场地（"田"字中间那一横一竖）
         self.cross_rects = [
-            Rect(-lane_w / 2, -self.hh, lane_w / 2, self.hh),   # 竖带
-            Rect(-self.hw, -lane_w / 2, self.hw, lane_w / 2),   # 横带
+            Rect(self.hw - lane_w / 2, 0, self.hw + lane_w / 2, self.H),  # 竖带（x=场心）
+            Rect(0, self.hh - lane_w / 2, self.W, self.hh + lane_w / 2),  # 横带（y=场心）
         ]
         # 外圈车道 = 贴着四面墙的一圈（"田"字的外框）。
         # 宽度默认和十字车道一样；ring_mm = 0 就退回只有十字。
@@ -83,10 +88,10 @@ class FieldModel:
             rw_x = min(ring_w, self.hw)
             rw_y = min(ring_w, self.hh)
             self.ring_rects = [
-                Rect(-self.hw, self.hh - rw_y, self.hw, self.hh),      # 上
-                Rect(-self.hw, -self.hh, self.hw, -self.hh + rw_y),    # 下
-                Rect(-self.hw, -self.hh, -self.hw + rw_x, self.hh),    # 左
-                Rect(self.hw - rw_x, -self.hh, self.hw, self.hh),      # 右
+                Rect(0, 0, self.W, rw_y),                  # 上（y=0）
+                Rect(0, self.H - rw_y, self.W, self.H),    # 下（y=H）
+                Rect(0, 0, rw_x, self.H),                  # 右（x=0）
+                Rect(self.W - rw_x, 0, self.W, self.H),    # 左（x=W）
             ]
         # 所有灰色车道（十字 + 外圈）
         self.lane_rects = self.cross_rects + self.ring_rects
@@ -99,11 +104,9 @@ class FieldModel:
         self.yellow_rects = []
         for sx in (-1, 1):
             for sy in (-1, 1):
-                x0 = sx * inner
-                x1 = sx * (inner + size)
-                y0 = sy * inner
-                y1 = sy * (inner + size)
-                self.yellow_rects.append(Rect(x0, y0, x1, y1))
+                cx = self.hw + sx * (inner + size / 2.0)
+                cy = self.hh + sy * (inner + size / 2.0)
+                self.yellow_rects.append(Rect.from_center(cx, cy, size, size))
 
         # 启停区（蓝色，可放车、也可放雷达）
         self.start_zones = []
@@ -129,6 +132,8 @@ class FieldModel:
         ms = cfg.get("mission", {}) or {}
         self.mission_route = list(ms.get("route", []))
         self.mission_speed = float(ms.get("speed_mm_s", 250))
+        # START 指向哪个启停区（GUI 里可以选择 1/2）
+        self.mission_start_zone = str(ms.get("start_zone", "") or "")
 
         # 5×5 细胞网格（按淡黄块边长分格，居中）
         self._build_cell_grid(cfg)
@@ -139,6 +144,7 @@ class FieldModel:
         self.lidar_y = float(ld["y"])
         self.lidar_yaw = float(ld["yaw_deg"])
         self.lidar_mount = ld.get("mount", "")
+        self.lidar_on_car = bool(ld.get("on_car", True))
         # 设备角度是"顺时针为正"（文档：雷达顺时针旋转，且帧内角度值递增）。
         # 转成数学的逆时针为正必须取反，否则整个点云是镜像的（南北翻转）。
         self.angle_cw = bool(ld.get("angle_cw", True))
@@ -218,7 +224,7 @@ class FieldModel:
         return d / self.angle_sign
 
     def in_field(self, x, y):
-        return -self.hw <= x <= self.hw and -self.hh <= y <= self.hh
+        return 0.0 <= x <= self.W and 0.0 <= y <= self.H
 
     # ---------- 5×5 细胞网格 ----------
 
@@ -240,8 +246,8 @@ class FieldModel:
         self.cell_mm = min(want, self.W / self.cell_cols, self.H / self.cell_rows)
         mx = (self.W - self.cell_cols * self.cell_mm) / 2.0
         my = (self.H - self.cell_rows * self.cell_mm) / 2.0
-        self.gx = [-self.hw + mx + i * self.cell_mm for i in range(self.cell_cols + 1)]
-        self.gy = [-self.hh + my + i * self.cell_mm for i in range(self.cell_rows + 1)]
+        self.gx = [mx + i * self.cell_mm for i in range(self.cell_cols + 1)]
+        self.gy = [my + i * self.cell_mm for i in range(self.cell_rows + 1)]
         self.grid_margin = (mx, my)
 
     def cell_rect(self, c, r):
@@ -268,15 +274,21 @@ class FieldModel:
         return c, r
 
     def cell_label(self, c, r):
-        """第 c 列 → 字母 A..E（从左到右），第 r 行 → 数字 1..5（从下往上）。"""
-        return f"{chr(ord('A') + c)}{r + 1}"
+        """栅格索引 → 视觉格名：A1 在左下、E5 在右上。
+
+        新坐标系 +x 向左、+y 向下：索引 c=0 是靠右墙的一列（E），
+        r=0 是靠上墙的一行（5），所以字母和数字都要反过来。
+        """
+        letter = chr(ord('A') + (self.cell_cols - 1 - c))
+        number = self.cell_rows - r
+        return f"{letter}{number}"
 
     def resolve_waypoint(self, name):
         """把名字换成坐标。START = 雷达所在的那个启停区。找不到返回 None。"""
         if name in ("START", "start", "起点"):
             # mount 只是给人看的标签，填"自定义"之类对不上启停区名字时，
             # 直接退回首启停区，别让整条九点路线因为一个标签解析失败。
-            want = self.lidar_mount
+            want = self.mission_start_zone or self.lidar_mount
             for z in self.start_zones:
                 if z["name"] == want:
                     return (z["cx"], z["cy"])
@@ -325,13 +337,13 @@ class Grid:
 
     # 坐标换算
     def w2c(self, x, y):
-        ix = int((x + self.field.hw) / self.cell)
-        iy = int((y + self.field.hh) / self.cell)
+        ix = int(x / self.cell)
+        iy = int(y / self.cell)
         return ix, iy
 
     def c2w(self, ix, iy):
-        return (-self.field.hw + (ix + 0.5) * self.cell,
-                -self.field.hh + (iy + 0.5) * self.cell)
+        return ((ix + 0.5) * self.cell,
+                (iy + 0.5) * self.cell)
 
     def inside(self, ix, iy):
         return 0 <= ix < self.nx and 0 <= iy < self.ny
@@ -341,10 +353,10 @@ class Grid:
         """按场地模型生成可通行掩码（逐格问 FieldModel.is_drivable）。"""
         mask = [[False] * self.nx for _ in range(self.ny)]
         for iy in range(self.ny):
-            y = -self.field.hh + (iy + 0.5) * self.cell
+            y = (iy + 0.5) * self.cell
             row = mask[iy]
             for ix in range(self.nx):
-                x = -self.field.hw + (ix + 0.5) * self.cell
+                x = (ix + 0.5) * self.cell
                 row[ix] = self.field.is_drivable(x, y)
         return mask
 
@@ -377,9 +389,9 @@ class Grid:
             ix0, iy0 = self.w2c(cx - reach, cy - reach)
             ix1, iy1 = self.w2c(cx + reach, cy + reach)
             for iy in range(max(0, iy0), min(self.ny, iy1 + 2)):
-                wy = -self.field.hh + (iy + 0.5) * self.cell
+                wy = (iy + 0.5) * self.cell
                 for ix in range(max(0, ix0), min(self.nx, ix1 + 2)):
-                    wx = -self.field.hw + (ix + 0.5) * self.cell
+                    wx = (ix + 0.5) * self.cell
                     if math.hypot(wx - cx, wy - cy) <= r + pad:
                         blocked[iy][ix] = True
         return blocked
@@ -506,9 +518,17 @@ def detect_cylinders(points, cfg, field: FieldModel):
     rmin = float(cfg["scan"]["range_min_mm"])
     rmax = float(cfg["scan"]["range_max_mm"])
     lx, ly = field.lidar_x, field.lidar_y
+    on_car = bool(getattr(field, "lidar_on_car", False))
+    # 雷达现在装在车体内部：启停区里的回波一定是车体/机构自身，不可能是障碍物。
+    # 启停区内的点直接丢掉，后面聚类中心落在启停区的簇也丢掉。
+    start_rects = [z['rect'] for z in field.start_zones]
+    # 雷达装在车上、车会移动时，"到固定安装点的距离"没有意义：
+    # 每个点的量程已经在采集时按当时雷达位置过滤过了，这里只保留场地内。
     pts = [p for p in points
            if field.in_field(p[0], p[1])
-           and rmin <= math.hypot(p[0] - lx, p[1] - ly) <= rmax]
+           and not any(r.contains(p[0], p[1]) for r in start_rects)
+           and (on_car
+                or rmin <= math.hypot(p[0] - lx, p[1] - ly) <= rmax)]
 
     min_blob = int(cc.get("blob_min_points", 3))
     out = []
@@ -520,6 +540,9 @@ def detect_cylinders(points, cfg, field: FieldModel):
 
         cx = sum(p[0] for p in cl) / n
         cy = sum(p[1] for p in cl) / n
+        # 簇中心落在启停区：车体自身回波，直接丢弃
+        if any(r.contains(cx, cy) for r in start_rects):
+            continue
         dist = math.hypot(cx - lx, cy - ly)
         fit = _fit_circle(cl) if n >= 3 else None
 
@@ -571,7 +594,7 @@ def centerline_cost(field, bias=3.0):
         return min(abs(v - a) for a in arr)
 
     def cost(ix, iy):
-        x, y = -field.hw + (ix + 0.5) * field.cell, -field.hh + (iy + 0.5) * field.cell
+        x, y = (ix + 0.5) * field.cell, (iy + 0.5) * field.cell
         off = min(nearest(x, xc), nearest(y, yc))       # 只要求贴着任意一条中线
         return bias * (off / field.cell_mm)
 
@@ -1025,7 +1048,8 @@ def plan_path(grid, mask, cylinders, start, goal, robot_radius,
 
 def plan_mission(field, grid, mask, cylinders, route_names=None,
                  robot_radius=170.0, cell_block=None, cost_fn=None,
-                 turn_entry_fn=None, entry_first_deg=None):
+                 turn_entry_fn=None, entry_first_deg=None,
+                 route_points=None):
     """整条任务路线：逐段 A* + 汇总。
 
     route_names 默认取 field.mission_route（START → 扫码 → 原料 → 粗加工 → 暂存 → … → START）。
@@ -1038,7 +1062,12 @@ def plan_mission(field, grid, mask, cylinders, route_names=None,
         entry_first_deg: 第 1 段的入场朝向（None = 首步不约束）。
     """
     names = list(route_names or field.mission_route)
-    pts = [field.resolve_waypoint(n) for n in names]
+    # route_points：节点级坐标覆盖（GUI 九节点直接输入用，单位 mm）。
+    # 给了且长度对得上就用它；否则按路线名解析。
+    if route_points is not None and len(route_points) == len(names):
+        pts = list(route_points)
+    else:
+        pts = [field.resolve_waypoint(n) for n in names]
     legs = []
     total = 0.0
     for i in range(len(names) - 1):
@@ -1051,7 +1080,7 @@ def plan_mission(field, grid, mask, cylinders, route_names=None,
             legs.append(leg)
             continue
         entry = entry_first_deg if i == 0 else (
-            turn_entry_fn(a) if turn_entry_fn else None)
+            turn_entry_fn(a, names[i]) if turn_entry_fn else None)
         res = plan_path(grid, mask, cylinders, grid.w2c(*a), grid.w2c(*b),
                         robot_radius, cell_block=cell_block, cost_fn=cost_fn,
                         entry_heading_deg=entry)

@@ -53,32 +53,17 @@
 
 ================ 坐标怎么对上 ================
 
-field.json 里有两个场地位姿：
+新方案：里程计 = 固定场地坐标。
 
-    robot_start : 车起点（上电/复位时车摆的位置），mm/度。
-    lidar       : 雷达安装位姿（场地系，mm/度）。
-
-如果雷达就装在车上、原地扫描，这两个值应该一样（界面上有【雷达 = 车起点】）。
-雷达是固定在场边的，就把 lidar 改成实际位置。
-
-⚠ F407 的里程计 yaw 不是从 0 开始的：它直接用 JY901S 的绝对 yaw(Imu.Yaw)，
-上电时读到多少就是多少。所以除了场地起点，还要记住"车起点对应的里程计位姿"
-（界面第一次收到 /odom、且车在原点附近时会自动锁存；车不在起点时请手动点
-【此刻车在【车起点】→ 标定里程计】）。设：
-
-    dq = 车起点场地朝向 − 车起点里程计朝向
-
-规划在场地坐标系里做（mm），下发前换算成里程计坐标系（m/弧度）：
-
-    场地 → 里程计： p_odom = R(-dq) · (p_field − start_field) + start_odom
-    里程计 → 场地： p_field = R(dq) · (p_odom − start_odom) + start_field
-
-两个坐标系都是右手系（x 前、y 左、逆时针为正），所以只是一个平移+旋转。
-
-界面口径：状态栏位姿、鼠标悬停坐标、目标点读数、下发的 goto，全部用
-【里程计口径】（米 / 度，和 `ros2 topic echo /odom` 一模一样）；场地系只留在
-field.json 和"车起点 / 雷达安装位姿"这类安装参数里。屏幕上地图仍按场地正向画，
-所以点击换算对你不可见。
+    · 场地原点 = 启停区1 方块右上角；+x 向左、+y 向下；单位 mm（界面显示 m）。
+    · 车在启停区1 时 odom=(0.15,0.15,0)，在启停区2 时 (0.15,2.25,0)。
+    · 发车前在【雷达/地图】页选启停区、点【发车准备】；任务开头的 init 会发
+      /set_odom 把 odom 写成这个固定值。陀螺仪 0 是 ROS 侧软清零（IMU 原始 yaw
+      不一定为 0），只要车头朝 +x 即可。
+    · 界面所有坐标（状态栏、鼠标悬停、目标点、九节点、下发 goto）都用这套固定
+      场地坐标；场地几何在 field.json / mapping.py 里仍用 mm。
+    · 视觉 calibrate 仍会发 /set_odom 修漂移；GUI 的 odom_start 锚点会同步，
+      场地坐标保持不变。calibrate 的目标坐标要按固定场地系重新实测。
 
 ================ 运行前提 ================
 
@@ -105,7 +90,9 @@ from collections import deque
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, \
+    qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
 from car_interfaces.msg import Pose2D
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -163,7 +150,7 @@ COMMAND_TYPES = {
     'move':      {'params': 'dist_m', 'hint': '前进/后退距离(米)，负=后退'},
     'strafe':    {'params': 'dist_m', 'hint': '横向平移(米)，正=左'},
     'turn':      {'params': 'deg', 'hint': '转向角(度)，正=左转(逆时针)，负=右转'},
-    'goto':      {'params': 'x_m,y_m,yaw_deg', 'hint': '绝对位姿(里程计系)：x(米), y(米), 朝向(度)'},
+    'goto':      {'params': 'x_m,y_m,yaw_deg', 'hint': '绝对位姿(固定场地系)：x(米), y(米), 朝向(度)'},
     'gimbal':    {'params': 'yaw_deg,lift_deg,extend_deg', 'hint': '云台三轴绝对角(度)，逗号分隔'},
     'gimbal_yaw':  {'params': 'delta_deg[,tol_deg[,timeout_ms]]',
                     'hint': '云台 yaw 相对微调(度)：在当前角度上加减，只动 yaw 轴。'
@@ -182,12 +169,12 @@ COMMAND_TYPES = {
     'enable':    {'params': 'en', 'hint': 'true=使能 / false=失能'},
     'delay':     {'params': 'ms', 'hint': '原地等待毫秒数'},
     'init':      {'params': 'x_m,y_m[,yaw_deg]',
-                 'hint': '直接写里程计（发 /set_odom）：执行瞬间车所在的物理位置 = '
-                 '这里填的 odom 坐标 (米, 米, 度)。不靠视觉、不靠圆环，放在发车/启停区'
-                 '把累计漂移一次清掉。yaw_deg 可省略 = 保持当前航向。执行时会等 /odom '
-                 '真的变成目标值（默认最多 3s）再走下一条。'},
+                 'hint': '把当前物理位姿写成固定场地坐标（发 /set_odom）：'
+                 '执行瞬间车所在的物理位置 = 这里填的 (米, 米, 度)。发车时写 '
+                 '(0.15,0.15,0) 或 (0.15,2.25,0)，之后 odom 直接当场地坐标用。'
+                 'yaw_deg 可省略 = 保持当前航向。执行时会等 /odom 变成目标值再走下一条。'},
     'calibrate': {'params': 'x_m,y_m[,yaw_deg]',
-                 'hint': '圆环工位视觉矫正：填入"车体对准后应该处在的里程计坐标"(米)，'
+                 'hint': '圆环工位视觉矫正：填入"车体对准后应该处在的固定场地坐标"(米)，'
                  '例：2.0,1.0。由 vision_node 的 calibrate 业务用共享摄像头识别三个圆环，'
                  '小步动车把中间环对到画面标定基准，然后把这个 odom 坐标写进 /set_odom，'
                  '清除累计误差。第三个参数 yaw_deg 可选：填了就把校准后车体航向(度)一并写入 '
@@ -1051,6 +1038,56 @@ class GuiRosNode(Node):
 
 # ==================== tkinter 界面 ====================
 
+class RosLidar:
+    """把 Pi 上 d6_lidar 发布的 LaserScan 适配成 D6Lidar 的 on_frame 接口。
+
+    角度约定：Pi 节点发的是【设备原始角】（0..360°，D6 顺时针为正），
+    所以上位机继续用 field.angle_cw / angle_sign 和 mount_rel，不双重取反。
+    """
+
+    def __init__(self, node, topic, on_frame, on_log=None):
+        self.node = node
+        self.topic = topic
+        self.on_frame = on_frame
+        self.on_log = on_log or (lambda s: None)
+        self.error = ''
+        self._step = 0.9
+        self._sub = node.create_subscription(
+            LaserScan, topic, self._cb, qos_profile_sensor_data)
+        self.on_log(f'订阅 {topic}（Pi 上的 d6_lidar 节点）')
+
+    def open(self):
+        return True
+
+    def close(self):
+        try:
+            self.node.destroy_subscription(self._sub)
+        except Exception:  # noqa: BLE001
+            pass
+        self._sub = None
+        self.on_log('已退订雷达话题（Pi 节点继续运行）')
+
+    def step_deg(self):
+        return self._step
+
+    def _cb(self, msg):
+        inc = float(msg.angle_increment)
+        a0 = float(msg.angle_min)
+        if inc > 0:
+            self._step = math.degrees(inc)
+        ints = msg.intensities
+        pts = []
+        for i, r in enumerate(msg.ranges):
+            if not math.isfinite(r) or r <= 0.0:
+                continue
+            a = math.degrees(a0 + i * inc)
+            inten = ints[i] if i < len(ints) else 0
+            pts.append((a, r * 1000.0, inten))
+        if pts:
+            # Pi 节点每条消息是一整圈，所以 ring=True
+            self.on_frame(pts, True)
+
+
 class App:
     def __init__(self, root: tk.Tk, node: GuiRosNode):
         self.root = root
@@ -1068,11 +1105,17 @@ class App:
                             float(rs.get("y", self.field.lidar_y)),
                             float(rs.get("yaw_deg", self.field.lidar_yaw)))
 
-        # 车起点对应的【里程计】位姿。x/y 通常就是 (0,0)，但 yaw 不一定是 0：
-        # F407 用的是 JY901S 的绝对 yaw(Imu.Yaw)，上电时的值取决于模块姿态。
-        # 所以第一次收到 /odom（车还在起点附近）时自动锁存；否则要手动点标定。
-        # 三项都齐了（yaw 不是 None）才能把里程计换算到场地。
-        self.odom_start = [0.0, 0.0, None]
+        # 新坐标系下里程计 = 固定场地坐标：车在启停区1 时 odom=(0.15,0.15,0)，
+        # 在启停区2 时 (0.15,2.25,0)。任务开头的 init 会发 /set_odom 把 odom
+        # 写成这个值；这里先把锚点设好，界面/规划在 init 生效前也能用。
+        self.odom_start = [self.robot_start[0] / 1000.0,
+                           self.robot_start[1] / 1000.0,
+                           self.robot_start[2]]
+        self._last_car_pose = None
+        # init 自己会把 odom 设成目标值；GUI 锚点已经是目标，不能再叠加一次 shift。
+        self._ignore_next_odom_shift = False
+        self.start_zone = (self.cfg.get('mission', {}) or {}).get('start_zone', '') \
+            or (self.field.start_zones[0]['name'] if self.field.start_zones else '')
 
         # 车体是 300x300 的正方形（field.json: robot.size_mm）。
         # 只用于画图，按真实尺寸画才能一眼看出会不会蹭墙/蹭黄块。
@@ -1755,14 +1798,105 @@ class App:
         n = self.nodes[self.node_sel]
         route = n.get('route', '')
         pt = None
-        try:
-            pt = self.field.resolve_waypoint(route)
-        except Exception:  # noqa: BLE001
-            pt = None
+        x, y = n.get('x'), n.get('y')
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            pt = (float(x) * 1000.0, float(y) * 1000.0)
+        else:
+            try:
+                pt = self.field.resolve_waypoint(route)
+            except Exception:  # noqa: BLE001
+                pt = None
         where = f'场地 ({pt[0]:.0f}, {pt[1]:.0f})mm' if pt else '路线里解析不到坐标'
         self.node_info.set(
             f'第 {self.node_sel + 1}/{len(self.nodes)} 点 · 路线点「{route}」· {where} · '
             f'{len(n.get("actions", []))} 条动作')
+
+    def _open_node_coords(self):
+        """直接输入九节点坐标（场地系，米）。清空 = 回到路线名解析。"""
+        win = tk.Toplevel(self.root)
+        win.title('九节点坐标（场地系，米）')
+        win.transient(self.root)
+        ttk.Label(win, foreground='#6b6b6b',
+                  text='x 向 +x（视觉向左），y 向 +y（视觉向下）；'
+                       '清空 x/y = 回到路线名解析。').grid(
+            row=0, column=0, columnspan=3, sticky='w', padx=8, pady=6)
+        ttk.Label(win, text='节点').grid(row=1, column=0, sticky='w', padx=8)
+        ttk.Label(win, text='x (m)').grid(row=1, column=1)
+        ttk.Label(win, text='y (m)').grid(row=1, column=2)
+        pts = self._node_points()
+        rows = []
+        for i, n in enumerate(self.nodes):
+            route = str(n.get('route', ''))
+            pt = pts[i] if i < len(pts) else None
+            xv = f'{pt[0] / 1000.0:.3f}' if pt else ''
+            yv = f'{pt[1] / 1000.0:.3f}' if pt else ''
+            ttk.Label(win, text=f'{i + 1}. {route}').grid(
+                row=2 + i, column=0, sticky='w', padx=8, pady=1)
+            ex = ttk.Entry(win, width=9)
+            ex.insert(0, xv)
+            ex.grid(row=2 + i, column=1, padx=2, pady=1)
+            ey = ttk.Entry(win, width=9)
+            ey.insert(0, yv)
+            ey.grid(row=2 + i, column=2, padx=2, pady=1)
+            rows.append((n, ex, ey))
+
+        def apply():
+            bad = []
+            first = {}
+            for n, ex, ey in rows:
+                sx, sy = ex.get().strip(), ey.get().strip()
+                if not sx and not sy:
+                    n.pop('x', None)
+                    n.pop('y', None)
+                    continue
+                try:
+                    x, y = float(sx), float(sy)
+                except ValueError:
+                    bad.append(str(n.get('route', '?')))
+                    continue
+                if not (0.0 <= x <= self.field.W / 1000.0
+                        and 0.0 <= y <= self.field.H / 1000.0):
+                    bad.append(f'{n.get("route", "?")}(超范围)')
+                    continue
+                n['x'] = x
+                n['y'] = y
+                route = str(n.get('route', '')).strip()
+                if route and route not in first:
+                    first[route] = (x, y)
+            # 让地图上的工位 approach 点跟着九节点走（同名路线取第一次出现的点）。
+            # 第二次出现的同名路线保留自己的节点覆盖，地图上会额外画节点编号。
+            for route, (xm, ym) in first.items():
+                for z in self.cfg.get('work_zones', []) or []:
+                    if z.get('name') == route:
+                        z['approach'] = [xm * 1000.0, ym * 1000.0]
+                        break
+                for z in self.field.work_zones:
+                    if z['name'] == route:
+                        z['approach'] = (xm * 1000.0, ym * 1000.0)
+                        break
+            self._save_cfg()
+            self._save_nodes()
+            self.mission_legs = []
+            self._update_node_info()
+            try:
+                self.plan_mission()
+            except Exception:  # noqa: BLE001
+                pass
+            self._set_status(
+                '九节点坐标已保存（场地系 m），工位 approach 已同步'
+                + (f'；这些没填好/超范围：{"、".join(bad)}' if bad else '')
+                + '；已重新规划，看地图和动作序列')
+            win.destroy()
+
+        def clear_all():
+            for _n, ex, ey in rows:
+                ex.delete(0, tk.END)
+                ey.delete(0, tk.END)
+
+        ttk.Button(win, text='清空全部', command=clear_all).grid(
+            row=2 + len(rows), column=0, pady=6)
+        ttk.Button(win, text='应用并保存', command=apply).grid(
+            row=2 + len(rows), column=1, columnspan=2, sticky='ew', pady=6)
 
     def _copy_seq_to_node(self):
         if not self.nodes:
@@ -3047,6 +3181,15 @@ class App:
         # ---- 车起点 / 里程计原点 ----
         box = ttk.LabelFrame(tab, text='车起点（场地系 mm/°，安装参数）', padding=4)
         box.pack(fill=tk.X, pady=3)
+        srow = ttk.Frame(box); srow.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(srow, text='发车启停区', width=10).pack(side=tk.LEFT)
+        self.cb_start_zone = ttk.Combobox(
+            srow, width=12, state='readonly',
+            values=[z['name'] for z in self.field.start_zones])
+        self.cb_start_zone.set(self.start_zone)
+        self.cb_start_zone.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.cb_start_zone.bind('<<ComboboxSelected>>',
+                                lambda e: self._calibrate_odom_start())
         gf = ttk.Frame(box); gf.pack(fill=tk.X)
         self.ent_rx = self._grid_entry(gf, 0, 0, 'x', self.robot_start[0],
                                        self._apply_robot_start)
@@ -3060,12 +3203,13 @@ class App:
         self.ent_rdeg.bind('<Return>', lambda e: self._apply_robot_start())
         ttk.Button(gf2, text='应用', command=self._apply_robot_start).pack(side=tk.LEFT)
         ttk.Label(box, foreground='#a05a00', wraplength=330,
-                  text='上电/复位那一刻车所在的位姿。改这个值不会改里程计，只改地图↔里程计的换算。'
+                  text='发车前选启停区并点下面按钮：任务开头的 init 会把 odom 写成固定场地坐标'
+                       '（0.15,0.15,0 或 0.15,2.25,0）。x/y/yaw 只是换算参数，不会改 odom。'
                   ).pack(anchor='w', pady=(2, 0))
-        self.cal_var = tk.StringVar(value='里程计标定: 未标定')
+        self.cal_var = tk.StringVar(value='发车准备: 未设置')
         ttk.Label(box, textvariable=self.cal_var, foreground='#7a4fbf').pack(
             anchor='w', pady=(2, 0))
-        ttk.Button(box, text='此刻车在【车起点】→ 标定里程计',
+        ttk.Button(box, text='发车准备：应用所选启停区（写 odom 锚点）',
                    command=self._calibrate_odom_start).pack(fill=tk.X, pady=(2, 0))
 
         # ---- 操作 ----
@@ -3168,7 +3312,7 @@ class App:
         ttk.Button(row, text='规划', width=4, command=self.goto_cell).pack(side=tk.LEFT)
 
         row2 = ttk.Frame(box); row2.pack(fill=tk.X, pady=(2, 0))
-        ttk.Label(row2, text='目标 odom').pack(side=tk.LEFT)
+        ttk.Label(row2, text='目标场地(m)').pack(side=tk.LEFT)
         self.ent_gx = ttk.Entry(row2, width=7)
         self.ent_gx.pack(side=tk.LEFT, padx=(2, 0))
         ttk.Label(row2, text=',').pack(side=tk.LEFT)
@@ -3211,6 +3355,8 @@ class App:
         ttk.Button(row, text='规划全程（只算路，不动车）', command=self.plan_mission).pack(
             side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Button(row, text='清空', width=5, command=self.clear_route).pack(side=tk.LEFT)
+        ttk.Button(box, text='直接输入九节点坐标（场地系 m）',
+                   command=self._open_node_coords).pack(fill=tk.X, pady=(2, 0))
         self.mission_info = tk.StringVar(value='还没规划')
         ttk.Label(box, textvariable=self.mission_info, foreground=C_PATH,
                   wraplength=330).pack(anchor='w', pady=(2, 0))
@@ -3294,21 +3440,24 @@ class App:
         name = self.cb_mount.get()
         for z in self.field.start_zones:
             if z['name'] == name:
+                # 新坐标系：车在启停区时车头朝 +x（0°）。雷达装在车上，
+                # 场地 x/y/yaw 只是模拟/静态显示用，真正参与旋转扫描的是 mount_rel。
                 self._set(self.ent_lx, z['cx'])
                 self._set(self.ent_ly, z['cy'])
-                yaw = math.degrees(math.atan2(-z['cy'], -z['cx'])) % 360
-                self._set(self.ent_lz, round(yaw, 1))
+                self._set(self.ent_lz, 0.0)
                 self._apply_lidar_mount()
                 return
 
     def _mount_from_start(self):
         x, y, deg = self.robot_start
-        self._set(self.ent_lx, x)
-        self._set(self.ent_ly, y)
-        self._set(self.ent_lz, deg)
+        lx, ly, lyaw = spin_scan.lidar_pose(
+            x, y, deg, self.lidar_dx, self.lidar_dy, self.lidar_dyaw)
+        self._set(self.ent_lx, lx)
+        self._set(self.ent_ly, ly)
+        self._set(self.ent_lz, lyaw)
         self.cb_mount.set('自定义')
         self._apply_lidar_mount()
-        self._set_status('雷达位姿 = 车起点。雷达装在车上、原地扫描时用这个。')
+        self._set_status('雷达位姿 = 车起点 + mount_rel。雷达装在车上时用这个。')
 
     def _apply_lidar_mount(self):
         self.field.lidar_x = self._num(self.ent_lx, self.field.lidar_x)
@@ -3355,10 +3504,14 @@ class App:
         self.cfg['robot_start'] = {'x': self.robot_start[0],
                                    'y': self.robot_start[1],
                                    'yaw_deg': self.robot_start[2]}
+        # odom=固定场地坐标：手动改起点时锚点跟着走。
+        self.odom_start = [self.robot_start[0] / 1000.0,
+                           self.robot_start[1] / 1000.0,
+                           self.robot_start[2]]
         self._set_status(
             f'车起点更新为 ({self.robot_start[0]:.0f}, {self.robot_start[1]:.0f}) '
-            f'yaw={self.robot_start[2]:.0f}°。'
-            f'注意：必须和 F407 上电时车的真实位姿一致，否则地图上的车会跑偏。')
+            f'yaw={self.robot_start[2]:.0f}°；odom 锚点同步。'
+            f'注意：必须和发车时车的真实位姿一致。')
         self._redraw()
 
     def _apply_cw(self):
@@ -3445,46 +3598,102 @@ class App:
         oy = oy0 + (-dx * s + dy * c) / 1000.0
         return ox, oy, math.radians(wrap_deg(fdeg - dq_deg))
 
+    def _selected_start_zone(self):
+        """当前选中的启停区（GUI 下拉框优先，其次 field.json 的 mission.start_zone）。"""
+        name = ''
+        try:
+            name = self.cb_start_zone.get()
+        except Exception:
+            name = getattr(self, 'start_zone', '')
+        for z in self.field.start_zones:
+            if z['name'] == name:
+                return z
+        return self.field.start_zones[0] if self.field.start_zones else None
+
     def _calibrate_odom_start(self):
-        """把"当前里程计位姿"记成车起点。车此刻必须真的摆在 robot_start。"""
-        o = self.node.odom
-        if o is None:
-            messagebox.showwarning('没有里程计', '还没收到 /odom，等 F407 回传后再标定。')
+        """发车准备：把所选启停区设成 START，并把场地锚点写成固定场地坐标。
+
+        注意：这是 ROS 侧 odom 的软重置（任务开头的 init 会发 /set_odom），
+        不是把 IMU 原始 yaw 清零。车此刻必须真的在所选启停区中心、车头朝 +x。
+        """
+        z = self._selected_start_zone()
+        if z is None:
+            messagebox.showwarning('没有启停区', 'field.json 里没有启停区配置。')
             return
-        self.odom_start = [o[0], o[1], math.degrees(o[2])]
-        self.cal_var.set(
-            f'里程计标定: ({o[0]:+.3f}, {o[1]:+.3f})m θ={math.degrees(o[2]):+.1f}°')
-        self._set_status(
-            f'已标定：里程计 ({o[0]:+.3f},{o[1]:+.3f})m θ={math.degrees(o[2]):+.1f}° '
-            f'= 场地 ({self.robot_start[0]:.0f},{self.robot_start[1]:.0f})mm '
-            f'θ={self.robot_start[2]:.0f}°。现在地图上的车和实际对上了。')
-        # 雷达 = 车头 ⇒ 车起点朝向跟着一起改，车才会真的转过来
-        self.robot_start = (self.robot_start[0], self.robot_start[1],
-                            self.field.lidar_yaw)
+        self.robot_start = (float(z['cx']), float(z['cy']), 0.0)
+        self.odom_start = [z['cx'] / 1000.0, z['cy'] / 1000.0, 0.0]
         self.cfg['robot_start'] = {'x': self.robot_start[0],
                                    'y': self.robot_start[1],
-                                   'yaw_deg': self.robot_start[2]}
+                                   'yaw_deg': 0.0}
+        self.cfg.setdefault('mission', {})['start_zone'] = z['name']
+        self.field.mission_start_zone = z['name']
+        self.start_zone = z['name']
+        for ent, val in ((self.ent_rx, self.robot_start[0]),
+                         (self.ent_ry, self.robot_start[1]),
+                         (self.ent_rdeg, 0.0)):
+            try:
+                ent.delete(0, tk.END)
+                ent.insert(0, f'{val:g}')
+            except Exception:
+                pass
+        self.cal_var.set(
+            f'发车准备: {z["name"]} 中心 ({z["cx"]:.0f},{z["cy"]:.0f})mm '
+            f'= odom ({z["cx"]/1000:.3f},{z["cy"]/1000:.3f})m θ=0°')
+        # 真正把 /set_odom 发给 planner；成功时 /odom 会变成固定场地坐标。
+        init_cmd = [{'cmd': 'init',
+                     'x_m': round(z['cx'] / 1000.0, 3),
+                     'y_m': round(z['cy'] / 1000.0, 3),
+                     'yaw_deg': 0.0}]
         try:
-            self.ent_rdeg.delete(0, tk.END)
-            self.ent_rdeg.insert(0, f'{self.robot_start[2]:g}')
-        except Exception:
+            sent = bool(self._send_commands(init_cmd))
+        except Exception:  # noqa: BLE001
+            sent = False
+        if sent:
+            self._set_status(
+                f'已发送 init：把 odom 写成 ({z["cx"]/1000:.3f},'
+                f'{z["cy"]/1000:.3f},0)；等 /odom 更新后地图上的车会到{z["name"]}。')
+        else:
+            self._set_status(
+                f'没连上 motion_planner：只更新了界面锚点（{z["name"]}）。'
+                f'先启动 run_car.sh，再点【发车准备】。')
+        # 启停区变了，旧的 mission_legs 还是按旧 START 算的，必须重规划。
+        self.mission_legs = []
+        try:
+            self.mission_info.set('还没规划（启停区已切换，请重新点【规划全程】）')
+        except Exception:  # noqa: BLE001
             pass
         self._redraw()
 
+    def _send_commands(self, cmds):
+        """发序列；带 init 时把 GUI 锚点直接设成 init 目标。
+
+        固定场地系下 /odom 就是场地坐标：init/calibrate 的 /set_odom 会直接改变
+        /odom，GUI 不需要（也不能）再挪 odom_start，否则车会飞出地图。
+        """
+        for c in cmds:
+            if isinstance(c, dict) and c.get('cmd') == 'init':
+                try:
+                    x = float(c.get('x_m', 0.0))
+                    y = float(c.get('y_m', 0.0))
+                    yaw = float(c.get('yaw_deg', 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    break
+                self.odom_start = [x, y, yaw]
+                self.robot_start = (x * 1000.0, y * 1000.0, yaw)
+                self.cfg['robot_start'] = {'x': self.robot_start[0],
+                                           'y': self.robot_start[1],
+                                           'yaw_deg': yaw}
+                self._last_car_pose = self.robot_start
+                break
+        self._ignore_next_odom_shift = False
+        return self.node.send_sequence(cmds)
+
     def _apply_odom_shift(self, tx: float, ty: float, tth: float):
-        """里程计坐标系被视觉矫正平移（odom' = t + R(tth)·odom）后，把"车起点"
-        锚点做同样的姿态合成。这样 calibrate 重置里程计前后，场地↔里程计换算
-        完全一致：车在地图上的位置连续，后续规划/下发的 goto 不会跑偏。"""
-        if self.odom_start[2] is None:
-            return
-        c, s = math.cos(tth), math.sin(tth)
-        ox, oy = self.odom_start[0], self.odom_start[1]
-        self.odom_start[0] = tx + c * ox - s * oy
-        self.odom_start[1] = ty + s * ox + c * oy
-        self.odom_start[2] = wrap_deg(self.odom_start[2] + math.degrees(tth))
+        """固定场地系：/odom 本身就是场地坐标，/set_odom 已经直接改了 /odom，
+        GUI 锚点保持 init 目标不动。再挪锚点会把车推到地图外。"""
         self._set_status(
-            f'里程计已被视觉矫正重置（平移 {tx:+.3f},{ty:+.3f}m '
-            f'旋转 {math.degrees(tth):+.1f}°）：地图锚点已同步，场地坐标不变')
+            f'收到 /set_odom 矫正（{tx:+.3f},{ty:+.3f}m '
+            f'{math.degrees(tth):+.1f}°）：/odom 已是场地坐标，锚点保持')
         self._need_redraw = True
 
     def _robot_field(self):
@@ -3504,15 +3713,12 @@ class App:
         return ox, oy
 
     def _odom_str(self, fx, fy):
-        p = self._odom_of_field(fx, fy)
-        if p is None:
-            return 'odom 未标定'
-        return f'odom ({p[0]:+.3f}, {p[1]:+.3f}) m'
+        """界面统一显示固定场地坐标（米），不再显示里程计。"""
+        return f'场地 ({fx / 1000.0:+.3f}, {fy / 1000.0:+.3f}) m'
 
     def _odom_xy_str(self, fx, fy):
         """紧凑版，给列表用。"""
-        p = self._odom_of_field(fx, fy)
-        return '未标定' if p is None else f'({p[0]:+.2f},{p[1]:+.2f})m'
+        return f'({fx / 1000.0:+.2f},{fy / 1000.0:+.2f})m'
 
     # ==================== 雷达开关 ====================
 
@@ -3521,9 +3727,15 @@ class App:
             self.stop_lidar()
             return
         self._apply_lidar_mount()
+        source = str((self.cfg.get('lidar', {}) or {}).get('source', 'serial'))
         if self.var_sim.get():
             self.lidar = lidar_d6.SimLidar(
                 self.field, self._sim_obstacles(), on_frame=self._on_frame,
+                on_log=lambda s: self.lidar_q.put(('log', s)))
+        elif source == 'ros':
+            topic = str((self.cfg.get('lidar', {}) or {}).get('topic', '/d6/scan_raw'))
+            self.lidar = RosLidar(
+                self.node, topic, self._on_frame,
                 on_log=lambda s: self.lidar_q.put(('log', s)))
         else:
             self.lidar = lidar_d6.D6Lidar(
@@ -3535,7 +3747,12 @@ class App:
             messagebox.showerror('雷达打不开', err)
             return
         self.btn_conn.configure(text='断开')
-        mode = '模拟' if self.var_sim.get() else f'真机 {self._port_name()}'
+        if self.var_sim.get():
+            mode = '模拟'
+        elif source == 'ros':
+            mode = f'ROS {topic}'
+        else:
+            mode = f'真机 {self._port_name()}'
         self._set_status(f'【{mode}】已连接，点【① 扫描建图】开始（扫描时车保持静止）')
 
     def stop_lidar(self):
@@ -3552,7 +3769,7 @@ class App:
         if not obs:
             # 不再自动塞演示圆柱：障碍摆哪儿由【手动布置障碍】决定。
             # 只保留原料区转盘——它是真实凸起的实体，雷达本来就会扫到它。
-            obs = [{'x': -150, 'y': 1150, 'r': 150, 'intensity': 90}]
+            obs = [{'x': 1200, 'y': 50, 'r': 150, 'intensity': 90}]
         return obs
 
     # ==================== 雷达数据（后台线程 → 队列） ====================
@@ -3752,7 +3969,8 @@ class App:
                     f'雷达现在就是 {cur_lidar_yaw:+.0f}°，和目标一致，不用转。')
                 return
         elif sign == spin_scan.SIGN_AUTO:
-            sign = spin_scan.prefer_sign(lp[0], lp[1], lp[2])
+            sign = spin_scan.prefer_sign(lp[0], lp[1], lp[2],
+                                         self.field.hw, self.field.hh)
 
         # 顶墙检查：原地转扫过的是外接圆（300mm 车体 → 212mm），
         # 启停区里车中心离墙只有 150mm，直接转会把车头顶到墙上（电机堵转/丢步）。
@@ -4063,34 +4281,34 @@ class App:
         if len(s) < 2 or not s[0].isalpha() or not s[1:].isdigit():
             self._set_status('格子编号写法：A1 ~ E5')
             return
-        col = ord(s[0]) - ord('A')
-        row = int(s[1:]) - 1
-        if not (0 <= col < self.field.cell_cols and 0 <= row < self.field.cell_rows):
+        col_in = ord(s[0]) - ord('A')
+        row_in = int(s[1:]) - 1
+        if not (0 <= col_in < self.field.cell_cols and 0 <= row_in < self.field.cell_rows):
             self._set_status(f'超出范围：只有 A1~'
                              f'{chr(ord("A") + self.field.cell_cols - 1)}{self.field.cell_rows}')
             return
+        # 视觉格名 → 栅格索引：新坐标系 +x 向左、+y 向下，字母和数字都反着来。
+        col = self.field.cell_cols - 1 - col_in
+        row = self.field.cell_rows - 1 - row_in
         self.goal_world = self.field.cell_center(col, row)
         self._set_status(f'目标 {self.field.cell_label(col, row)}  '
                          f'{self._odom_str(*self.goal_world)}')
         self.plan_to_goal()
 
     def goto_odom(self):
-        """按里程计坐标（米）定目标 —— 和 `ros2 topic echo /odom` 同一套数。"""
+        """按固定场地坐标（米）定目标：x 向 +x（左），y 向 +y（下）。"""
         try:
-            ox = float(self.ent_gx.get())
-            oy = float(self.ent_gy.get())
+            fx_m = float(self.ent_gx.get())
+            fy_m = float(self.ent_gy.get())
         except Exception:
-            self._set_status('odom 目标按米填，例如 x=1.351 y=0.418')
+            self._set_status('场地目标按米填，例如 x=0.30 y=1.20')
             return
-        if self.odom_start[2] is None:
-            self._set_status('还没标定车起点，odom → 场地换算不出来：先点【标定里程计】')
-            return
-        fx, fy, _ = self._odom_to_field(ox, oy, 0.0)
+        fx, fy = fx_m * 1000.0, fy_m * 1000.0
         if not self.field.in_field(fx, fy):
-            self._set_status(f'目标 odom ({ox:+.3f}, {oy:+.3f}) m 换算后不在场地里')
+            self._set_status(f'目标 ({fx_m:+.3f}, {fy_m:+.3f}) m 不在场地里')
             return
         self.goal_world = (fx, fy)
-        self._set_status(f'目标 odom ({ox:+.3f}, {oy:+.3f}) m  '
+        self._set_status(f'目标场地 ({fx_m:+.3f}, {fy_m:+.3f}) m  '
                          f'[场地格 {self.field.cell_name(fx, fy)}]')
         self.plan_to_goal()
 
@@ -4209,6 +4427,8 @@ class App:
         if start_yaw_deg is None:
             start_yaw_deg = self._robot_field()[2]
         prev = wrap_deg(start_yaw_deg)
+        # 不做横移（麦轮横移漂移大）：每个拐点原地把车头/车尾摆到下一段
+        # 行驶方向，再沿段前进或后退；_leg_headings 的 DP 会让整段少掉头。
         hdgs = self._leg_headings(wps, prev, fixed_yaw_deg)
 
         for i, ((x, y), hdg) in enumerate(zip(wps, hdgs)):
@@ -4265,7 +4485,7 @@ class App:
             f'导航 → {self.field.cell_name(*self.goal_world)} '
             f'{self._odom_str(*self.goal_world)}',
             fixed_yaw_deg=yaw)
-        if not self.node.send_sequence(cmds):
+        if not self._send_commands(cmds):
             self._planner_missing()
             return
         self._set_status(f'已下发 {len(cmds) - 1} 个路点，motion_planner 接管…')
@@ -4284,6 +4504,20 @@ class App:
         """
         return [str(n.get('route', '')).strip() for n in self.nodes]
 
+    def _node_points(self):
+        """每个节点的场地坐标（mm）。节点带 x/y（米）覆盖就用自己的，否则按路线名解析。"""
+        out = []
+        for n in self.nodes:
+            x, y = n.get('x'), n.get('y')
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                out.append((float(x) * 1000.0, float(y) * 1000.0))
+            else:
+                try:
+                    out.append(self.field.resolve_waypoint(str(n.get('route', '')).strip()))
+                except Exception:  # noqa: BLE001
+                    out.append(None)
+        return out
+
     def plan_mission(self):
         routes = self._node_routes()
         if not routes and not self.field.mission_route:
@@ -4291,20 +4525,23 @@ class App:
             return
         # turn_entry_fn：每段起点 = 上一段的作业朝向（车头顺向进场少走一次原地转）；
         # 第 1 段用当前车头朝向
+        points = self._node_points() if routes else None
         legs, total = mapping.plan_mission(
             self.field, self.grid, self.mask, self.obstacles,
             routes or self.field.mission_route,
             self.field.robot_radius, cell_block=self._cell_block(),
             cost_fn=self._cost_fn(),
             turn_entry_fn=self._outward_yaw,
-            entry_first_deg=self._robot_field()[2])
+            entry_first_deg=self._robot_field()[2],
+            route_points=points)
         self.mission_legs = legs
         self.mission_total = total
         self.plan = None
         self._last_plan_kind = 'mission'
         # 作业点要求"机械臂侧朝场地外侧"，把该朝向挂到每段的终点上
         for leg in legs:
-            leg["final_yaw"] = self._outward_yaw(leg.get("to_xy"))
+            leg["final_yaw"] = self._outward_yaw(leg.get("to_xy"),
+                                                 leg.get("to_name"))
         ok = sum(1 for leg in legs if leg['ok'])
         eta = total / max(self.field.mission_speed, 1.0)
         self.mission_info.set(f'{ok}/{len(legs)} 段可通  总长 {total / 1000:.2f} m  '
@@ -4379,7 +4616,7 @@ class App:
                     '整车当前不是就绪/使能状态。点【执行】会先重新使能再下发，'
                     '确认周围安全后继续？'):
                 return
-        if not self.node.send_sequence(cmds):
+        if not self._send_commands(cmds):
             self._planner_missing()
             return
         n_goto = sum(1 for c in cmds if c['cmd'] == 'goto')
@@ -4413,11 +4650,10 @@ class App:
         cmds = [{'cmd': 'comment',
                  'text': f'九点任务：{len(self.nodes)} 个节点 / {len(self.mission_legs)} 段'}]
 
-        # ---- 启停区发车/停车：横移+直行进出，不在角上转向 ----
-        # 启停区角上只有 300×300，原地转斜角车角（对角线半长 212mm）会出界；
-        # 所以小范围内不转向，把位移拆成"横移 + 直行"两条指令，转向一律放到
-        # 格子中心（E5/E1，开阔车道交汇口）再做。第一段/最后一段分别从格子
-        # 中心重新规划，不在角上绕外圈矩形车道。
+        # ---- 启停区发车/停车：45° 斜向平移，不在角上转向 ----
+        # 启停区 300×300，原地转车角（对角线半长 212mm）会出界；麦轮可以
+        # 车头不动、X/Y 同时走一条 45° 直线。motion_planner 的 goto 在行进段
+        # 锁航向，正好就是"斜着平移出去/进来"，不需要新增底盘指令。
         start_pt = self.mission_legs[0]['from_xy']      # START = 启停区中心
         gateway = self._start_gateway_cell(start_pt)
         cur_f = self._robot_field()
@@ -4428,10 +4664,20 @@ class App:
 
         if car_at_start:
             gname = self.field.cell_name(*gateway)
-            # 发车：横移+直行到格子中心（不转向）
-            cmds += self._strafe_move_pair(
-                gateway[0] - cur[0], gateway[1] - cur[1], cur_f[2],
-                f'发车：横移到 {gname} 中心')
+            # 发车前软重置里程计：车在 START 中心、当前车头朝向 → odom 写成
+            # 固定场地坐标。之后所有 goto/规划都直接是场地坐标。
+            ix, iy, ith = self._field_to_odom(start_pt[0], start_pt[1], cur_f[2])
+            cmds.append({'cmd': 'init',
+                         'x_m': round(ix, 3), 'y_m': round(iy, 3),
+                         'yaw_deg': round(math.degrees(ith), 1)})
+            # 45° 斜向平移出启停区（车头不动，goto 让 X/Y 同时走）
+            gx, gy, gth = self._field_to_odom(gateway[0], gateway[1], cur_f[2])
+            cmds.append({'cmd': 'comment',
+                         'text': f'发车：45° 斜向到 {gname} 中心'})
+            cmds.append({'cmd': 'goto',
+                         'x_m': round(gx, 3), 'y_m': round(gy, 3),
+                         'yaw_deg': round(math.degrees(gth), 1),
+                         'arrive_yaw': True})
             # 节点 1 的动作放在"发车到格子中心"之后：开局那句 spin_scan 要的是
             # "先走到 E 中线、再原地转"，放在发车之前就会在启停区角上转（会顶墙）。
             self._append_node_actions(cmds, 0)
@@ -4508,9 +4754,15 @@ class App:
                 # yaw_deg 是里程计系、位移是场地系，差一个 dq 旋转；分解必须
                 # 在同一坐标系里做，否则两个坐标系差 180° 时横移/直行全反。
                 actual_yaw = self._odom_to_field_yaw_deg(actual_yaw)
-                cmds += self._strafe_move_pair(
-                    leg['to_xy'][0] - gateway[0], leg['to_xy'][1] - gateway[1],
-                    actual_yaw, '停车：横移回启停区')
+                # 停车：45° 斜向平移回启停区中心（车头保持最后一段的朝向）
+                sx, sy, sth = self._field_to_odom(
+                    leg['to_xy'][0], leg['to_xy'][1], actual_yaw)
+                cmds.append({'cmd': 'comment',
+                             'text': '停车：45° 斜向回启停区'})
+                cmds.append({'cmd': 'goto',
+                             'x_m': round(sx, 3), 'y_m': round(sy, 3),
+                             'yaw_deg': round(math.degrees(sth), 1),
+                             'arrive_yaw': True})
             else:
                 cmds += self._path_commands(
                     leg['path'], title,
@@ -4859,7 +5111,7 @@ class App:
 
     # ---------- 作业点到达朝向 ----------
 
-    def _outward_yaw(self, xy):
+    def _outward_yaw(self, xy, name=None):
         """作业点上要求车摆到的场地朝向。
 
         默认（face 不写）：机械臂侧朝工位外法线 —— 机械臂在车头逆时针 90°
@@ -4874,11 +5126,19 @@ class App:
         if xy is None:
             return None
         zone = None
-        for z in self.cfg.get("work_zones", []) or []:
-            ap = z.get("approach")
-            if ap and math.hypot(xy[0] - ap[0], xy[1] - ap[1]) <= 1.0:
-                zone = z
-                break
+        # 优先按路线名找工位：九节点坐标是直接输入的，可能和 field.json 的
+        # approach 差几十毫米，不能再靠“点 == approach”来匹配。
+        if name:
+            for z in self.cfg.get("work_zones", []) or []:
+                if z.get("name") == name:
+                    zone = z
+                    break
+        if zone is None:
+            for z in self.cfg.get("work_zones", []) or []:
+                ap = z.get("approach")
+                if ap and math.hypot(xy[0] - ap[0], xy[1] - ap[1]) <= 1.0:
+                    zone = z
+                    break
         if zone is None:
             return None
         # 机械臂要指向的方向 = 从停车点指向该作业区中心（原料区的停车点偏了
@@ -4924,13 +5184,14 @@ class App:
         return s, ox, oy
 
     def _w2p(self, x, y):
+        # 新坐标系：+x 向左、+y 向下；x=0 在画布右侧（启停区1），y=0 在顶部。
         s, ox, oy = self._transform()
-        return ox + (x + self.field.hw) * s, oy + (self.field.hh - y) * s
+        return ox + (self.field.W - x) * s, oy + y * s
 
     def _px_to_world(self, px, py):
         s, ox, oy = self._transform()
-        x = (px - ox) / s - self.field.hw
-        y = self.field.hh - (py - oy) / s
+        x = self.field.W - (px - ox) / s
+        y = (py - oy) / s
         if not self.field.in_field(x, y):
             return None
         return x, y
@@ -4971,6 +5232,17 @@ class App:
             c.create_text(x, y, text=z['name'][-1], fill='white',
                           font=('', 11, 'bold'))
 
+        # 九节点坐标（直接输入/覆盖）：和工位 approach 分开画，方便核对。
+        if self.nodes:
+            for i, pt in enumerate(self._node_points()):
+                if not pt:
+                    continue
+                px, py = self._w2p(*pt)
+                c.create_oval(px - 4, py - 4, px + 4, py + 4,
+                              outline='#c22a52', width=2)
+                c.create_text(px + 6, py - 6, text=str(i + 1), anchor='w',
+                              fill='#c22a52', font=('Consolas', 8, 'bold'))
+
         # 被障碍占住、整格不能通车的格子
         for (cc, rr) in self.blocked_cells:
             r = f.cell_rect(cc, rr)
@@ -4997,7 +5269,10 @@ class App:
                                   font=('', 9))
 
         # 雷达点云
+        # 启停区内的点：雷达在车内，这里是车体自身回波，不画
         for x, y, *_ in self.points[:4000]:
+            if any(z['rect'].contains(x, y) for z in f.start_zones):
+                continue
             px, py = self._w2p(x, y)
             c.create_rectangle(px - 1, py - 1, px + 1, py + 1,
                                outline=C_POINT, fill=C_POINT)
@@ -5071,6 +5346,23 @@ class App:
         else:
             # 没有里程计时按"车停在起点"画 —— 离线也能核对车体尺寸和朝向
             fx, fy, fd = self.robot_start
+
+        # 位姿保护：NaN / 场外不能让图标静默消失。
+        pose_warn = ''
+        try:
+            finite = all(math.isfinite(float(v)) for v in (fx, fy, fd))
+        except (TypeError, ValueError):
+            finite = False
+        if not finite:
+            fx, fy, fd = self._last_car_pose or self.robot_start
+            pose_warn = '车位姿 NaN，画在上一有效位置'
+        elif not self.field.in_field(fx, fy):
+            pose_warn = (f'车在场外 ({fx / 1000.0:+.2f},{fy / 1000.0:+.2f})m，'
+                         f'图标钉在边界')
+            fx = min(max(fx, 0.0), self.field.W)
+            fy = min(max(fy, 0.0), self.field.H)
+        else:
+            self._last_car_pose = (fx, fy, fd)
         hf = self.robot_size / 2.0
         ca, sa = math.cos(math.radians(fd)), math.sin(math.radians(fd))
 
@@ -5100,6 +5392,9 @@ class App:
         elif not live:
             c.create_text(*_corner(0, -hf - 40), text='车（未接车，按起点画）',
                           fill='#8d8d8d', font=('', 8))
+        if pose_warn:
+            c.create_text(*_corner(0, -hf - 40), text='⚠ ' + pose_warn,
+                          fill='#c62828', font=('', 8, 'bold'))
 
         # 雷达：位置/朝向跟着车走（雷达装在车上时），并画出可见扇区
         lp = self._lidar_pose_field((fx, fy, fd))
@@ -5169,30 +5464,30 @@ class App:
         disconnected = (o is not None and age is not None and age > 1.0)
 
         if disconnected:
+            if self.odom_start[2] is not None:
+                fx, fy, fd = self._odom_to_field(*o)
+                last = f'场地 x={fx / 1000:+.3f}m y={fy / 1000:+.3f}m θ={fd:+.1f}°'
+            else:
+                last = (f'odom x={o[0]:+.3f}m y={o[1]:+.3f}m '
+                        f'θ={math.degrees(o[2]):+.1f}°')
             self.pose_var.set(
-                f'⚠ 里程计断连 {age:.1f}s：树莓派断电 / 掉线 / 串口断？'
-                f'    最后收到 x={o[0]:+.3f}m y={o[1]:+.3f}m '
-                f'θ={math.degrees(o[2]):+.1f}°（这是旧数据，别当现在的位姿用）')
+                f'⚠ 断连 {age:.1f}s：树莓派断电 / 掉线 / 串口断？'
+                f'    最后收到 {last}（这是旧数据，别当现在的位姿用）')
         elif o:
-            # 第一次收到里程计、且车还在起点附近（|x|,|y| < 0.2m）→ 自动锁存
-            # 里程计 yaw。JY901S 上电 yaw 不一定是 0，这一步不能省。
-            if self.odom_start[2] is None and abs(o[0]) < 0.20 and abs(o[1]) < 0.20:
-                self.odom_start = [o[0], o[1], math.degrees(o[2])]
-                self._set_status(
-                    f'已自动标定里程计起点（θ={math.degrees(o[2]):+.1f}°）。'
-                    f'如果车现在不在场地起点，请把车摆回去后重新点【标定里程计】。')
+            # 新方案下 odom 就是固定场地坐标：锚点由“发车准备/init”设定，
+            # 不再按“车在 (0,0) 附近”自动锁存（启停区2 的 y=2.25 会漏掉）。
             if self.odom_start[2] is not None:
                 fx, fy, fd = self._odom_to_field(*o)
                 self.pose_var.set(
-                    f'里程计 x={o[0]:+.3f}m y={o[1]:+.3f}m θ={math.degrees(o[2]):+.1f}°    '
+                    f'场地 x={fx / 1000:+.3f}m y={fy / 1000:+.3f}m θ={fd:+.1f}°    '
                     f'[场地格 {self.field.cell_name(fx, fy)}]')
                 self.cal_var.set(
-                    f'里程计标定: ({self.odom_start[0]:+.3f}, '
+                    f'发车锚点: ({self.odom_start[0]:+.3f}, '
                     f'{self.odom_start[1]:+.3f})m θ={self.odom_start[2]:+.1f}°')
             else:
                 self.pose_var.set(
-                    f'里程计 x={o[0]:+.3f}m y={o[1]:+.3f}m θ={math.degrees(o[2]):+.1f}°    '
-                    f'⚠ 未标定车起点（车不在起点附近，或刚上电）：把车摆到起点后点【标定里程计】')
+                    f'场地 x={o[0]:+.3f}m y={o[1]:+.3f}m θ={math.degrees(o[2]):+.1f}°    '
+                    f'⚠ 未发车准备：在【雷达/地图】页选启停区后点【发车准备】')
         else:
             self.pose_var.set('当前位姿: 未收到 /odom（检查 run_car.sh / 串口）')
 
@@ -5379,7 +5674,7 @@ class App:
         if not self.commands:
             messagebox.showwarning('空序列', '先添加几条指令')
             return
-        if not self.node.send_sequence(self.commands):
+        if not self._send_commands(self.commands):
             self._planner_missing()
 
 

@@ -45,4 +45,6 @@ def generate_launch_description():
         ),
         # 7. 手柄控制（/joy -> /cmd_vel /cmd_enable /cmd_servo /cmd_gimbal /cmd_led）
         car_node('joy_control', 'joy_control_node', 'joy_control'),
+        # 8. D6 激光雷达：USB 串口 -> /d6/scan_raw（上位机订阅，串口归 Pi）
+        car_node('d6_lidar', 'd6_lidar_node', 'd6_lidar'),
     ])
