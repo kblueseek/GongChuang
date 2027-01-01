@@ -6,12 +6,14 @@
 
 #include "header.h"
 
-/* 200 Hz。总线预算：每拍 5 包广播(8B) + 3 条云台单机帧(7B)，最坏装填 ~1250 bit
-   ≈ 2.5ms@500k；7 个电机 10ms 回帧再占 ~21%。200Hz 合计约 76%，留 1/4 余量。*/
+/* 200 Hz。CAN1 当前 1 Mbps：每拍 4 轮 0xAA 广播（6 包）+ 云台两轴 ZDT 单机帧
+   + 达妙 MIT 帧，共约 9 帧、最坏约 1.1~1.3 ms；加上 6 路 ZDT 100Hz 回传和达妙
+   200Hz 回传，总线目标负载约四成，仍留有余量（实车以错误计数/示波器为准）。*/
 #define CHASSIS_TASK_UPDATE_TICK 5
 #define WHEEL_M_PER_COUNT  ((2.0f * PI * WHEEL_RADIUS_M) / 65536.0f)
 #define CHASSIS_HEADING_ENABLE        1       /* 1=启用航向修正 0=退回手动自旋指令 */
 #define CHASSIS_HEADING_YAW_DIR       (1.0f)
+#define CHASSIS_RETURN_ARRIVED_M      0.02f   /* m，距零点小于此值判回零到位并停车 */
 
 static ZdtMulti_t s_MultiCtx;
 Chassis_t Chassis;
@@ -109,6 +111,38 @@ static float Chassis_Limit(float value, float limit)
     if (!(limit > 0.0f))
         limit = 0.0f;
     return ConstrainF(value, limit, -limit);
+}
+
+/* 位置环二维速度等比例限幅：X/Y 任一方向超限时按比例缩小整个向量，
+   保持斜向运动方向不变，不再分别截断把轨迹拧弯。
+   某轴限幅 <=0 时仍按原语义锁死该轴，不影响另一轴。 */
+static void Chassis_LimitVectorXY(float* vx, float* vy)
+{
+    float scale = 1.0f;
+
+    if (!(PiTune.MaxSpeedX > 0.0f)) {
+        *vx = 0.0f;
+    } else {
+        float ax = fabsf(*vx);
+        if (ax > PiTune.MaxSpeedX)
+            scale = PiTune.MaxSpeedX / ax;
+    }
+
+    if (!(PiTune.MaxSpeedY > 0.0f)) {
+        *vy = 0.0f;
+    } else {
+        float ay = fabsf(*vy);
+        if (ay > PiTune.MaxSpeedY) {
+            float sy = PiTune.MaxSpeedY / ay;
+            if (sy < scale)
+                scale = sy;
+        }
+    }
+
+    if (scale < 1.0f) {
+        *vx *= scale;
+        *vy *= scale;
+    }
 }
 
 /* 每轮方向系数（按实际安装方向标定 ±1，见 RobotConfig.h） */
@@ -337,13 +371,14 @@ static void Chassis_PoseControl(float targetX, float targetY)
     Chassis.Move.Vy /= CHASSIS_AXIS_GAIN_Y;
 
     /* 位置环输出同样受"运动最大速度"限制：上位机把限幅调小后，
-       不管是摇杆速度模式还是自动导航的位置模式，都超不过去。 */
-    Chassis.Move.Vx = Chassis_Limit(Chassis.Move.Vx, PiTune.MaxSpeedX);
-    Chassis.Move.Vy = Chassis_Limit(Chassis.Move.Vy, PiTune.MaxSpeedY);
+       不管是摇杆速度模式还是自动导航的位置模式，都超不过去。
+       按向量等比例缩放，保持斜向运动方向。 */
+    Chassis_LimitVectorXY(&Chassis.Move.Vx, &Chassis.Move.Vy);
 
     /* 蓝牙回零到位判定：距离零点足够近则停车、清请求、清积分 */
     if (PiCommand.ReturnHome &&
-        sqrtf(Chassis.Pos.X * Chassis.Pos.X + Chassis.Pos.Y * Chassis.Pos.Y) < 0.0f)
+        Chassis.Pos.X * Chassis.Pos.X + Chassis.Pos.Y * Chassis.Pos.Y <
+            CHASSIS_RETURN_ARRIVED_M * CHASSIS_RETURN_ARRIVED_M)
     {
         Chassis.Move.Vx = 0;
         Chassis.Move.Vy = 0;

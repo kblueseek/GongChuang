@@ -480,6 +480,18 @@ uint8_t Ops_GetPosition(float *x_m, float *y_m)
 
     *x_m = px * c - py * s;
     *y_m = px * s + py * c;
+
+    /* 安装偏心补偿：OPS 世界位置 = 车体旋转中心 + R(Imu.Yaw)·(dx, dy)。
+       底盘位置环要的是旋转中心；偏置向量随车头一起转，这里反算掉。 */
+    {
+        float yaw = Imu.Yaw * PI / 180.0f;
+        float cy = cosf(yaw);
+        float sy = sinf(yaw);
+        float dx = OPS_MOUNT_X_MM * 0.001f;
+        float dy = OPS_MOUNT_Y_MM * 0.001f;
+        *x_m -= dx * cy - dy * sy;
+        *y_m -= dx * sy + dy * cy;
+    }
     return 1u;
 }
 

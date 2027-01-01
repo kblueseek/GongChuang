@@ -72,6 +72,13 @@ static const float s_CmdSign[3] = {
     GIMBAL_LIFT_CMD_SIGN, GIMBAL_EXTEND_CMD_SIGN
 };
 
+/* 各轴软限位前的最大减速度（°/s²），见 RobotConfig.h 说明。 */
+static const float s_LimitDecel[3] = {
+    GIMBAL_YAW_LIMIT_DECEL_DEG_S2,
+    GIMBAL_LIFT_LIMIT_DECEL_DEG_S2,
+    GIMBAL_EXTEND_LIMIT_DECEL_DEG_S2
+};
+
 /* 三轴的顺序固定为 0=Yaw 1=Lift 2=Extend，和 PiCommand.GimbalVel[] 的下标一致 */
 static ZdtMotor_t* const s_Axis[3] = {
     &Gimbal.Yaw.Motor, &Gimbal.Lift.Motor, &Gimbal.Extend.Motor
@@ -195,11 +202,37 @@ static void Gimbal_SyncLimits(void)
 static float s_YawCmdDps = 0.0f;
 #endif
 
+/* 朝限位方向运动时按 v <= sqrt(2*a*(剩余距离-margin)) 限速。
+   cmdInEncoder 正值 = 让 rel 变大；返回限幅后的编码器坐标速度。 */
+static float Gimbal_LimitSpeedByRange(uint8_t i, float rel, float cmdInEncoder)
+{
+    float decel = s_LimitDecel[i];
+
+    if (cmdInEncoder > 0.0f) {
+        float usable = s_MaxDeg[i] - rel - GIMBAL_LIMIT_STOP_MARGIN_DEG;
+        if (usable <= 0.0f)
+            return 0.0f;
+        if (decel > 0.0f) {
+            float vmax = sqrtf(2.0f * decel * usable);
+            if (cmdInEncoder > vmax)
+                return vmax;
+        }
+    } else if (cmdInEncoder < 0.0f) {
+        float usable = rel - s_MinDeg[i] - GIMBAL_LIMIT_STOP_MARGIN_DEG;
+        if (usable <= 0.0f)
+            return 0.0f;
+        if (decel > 0.0f) {
+            float vmax = sqrtf(2.0f * decel * usable);
+            if (-cmdInEncoder > vmax)
+                return -vmax;
+        }
+    }
+    return cmdInEncoder;
+}
+
 /* 单轴目标转速写入（带限位）。离线 / 中位未锁存时一律给 0。 */
 static void Gimbal_SetAxisSpeed(uint8_t i, float degPerSec)
 {
-    const float stopBand = 5.0f;   /* 离限位多近（°）就强制停 */
-
     if (!Axis_IsOnline(i) || !s_OffsetValid[i]) {
         GimbalTx.Rpm[i] = 0.0f;
 #if GIMBAL_YAW_USE_DM
@@ -213,9 +246,8 @@ static void Gimbal_SetAxisSpeed(uint8_t i, float degPerSec)
     /* 先把速度换到编码器坐标：正值 = 让 rel 变大。这样"往里推/往外拉"的判断
        与电机转向设置无关，编码器方向相反的轴（Yaw）也不会把限位判断弄反。 */
     float cmdInEncoder = degPerSec * s_CmdSign[i];
-    if ((cmdInEncoder > 0.0f && rel >= s_MaxDeg[i] - stopBand) ||
-        (cmdInEncoder < 0.0f && rel <= s_MinDeg[i] + stopBand))
-        degPerSec = 0.0f;
+    cmdInEncoder = Gimbal_LimitSpeedByRange(i, rel, cmdInEncoder);
+    degPerSec = cmdInEncoder * s_CmdSign[i];
 
 #if GIMBAL_YAW_USE_DM
     /* 梯形曲线的"斜坡段"：ZDT 靠 F6 帧的 acc 字节在驱动器里做，达妙没有，
@@ -226,12 +258,11 @@ static void Gimbal_SetAxisSpeed(uint8_t i, float degPerSec)
         if (delta > step)       delta = step;
         else if (delta < -step) delta = -step;
         s_YawCmdDps += delta;
-        /* 斜坡可能仍残留向外的速度，软限位必须约束实际下发值。
-           到限位时立即清零；往行程内退回仍按斜坡启动。 */
-        float actualDir = s_YawCmdDps * s_CmdSign[i];
-        if ((actualDir > 0.0f && rel >= s_MaxDeg[i] - stopBand) ||
-            (actualDir < 0.0f && rel <= s_MinDeg[i] + stopBand))
-            s_YawCmdDps = 0.0f;
+        /* 斜坡可能仍残留向外的速度，软限位减速曲线必须约束实际下发值。
+           到硬停止余量内立即清零；往行程内退回仍按斜坡启动。 */
+        float actualEncoder = s_YawCmdDps * s_CmdSign[i];
+        actualEncoder = Gimbal_LimitSpeedByRange(i, rel, actualEncoder);
+        s_YawCmdDps = actualEncoder * s_CmdSign[i];
         degPerSec = s_YawCmdDps;
     }
 #endif
@@ -325,6 +356,7 @@ static void Gimbal_ApplyTune(void)
 #endif
 #include "GimbalGuard.h"
 static volatile uint8_t s_GuardReferenced;
+static volatile uint8_t s_GuardBlockPending;
 
 static int Guard_Fresh(void)
 {
@@ -376,6 +408,31 @@ static void Gimbal_ApplyZero(void)
     s_GuardReferenced = 1;
 #endif
 }
+
+#if GIMBAL_GEOMETRY_GUARD
+/* 几何守卫拒绝输出后（由底盘任务置位），在云台任务上下文里清状态：
+   清位置环 PID/目标，避免积分饱和；清达妙斜坡，避免解除后突然冲出去；
+   清速度时间戳，要求重新下发指令（反向/重新给目标）再动作。 */
+static void Gimbal_HandleGuardBlock(void)
+{
+    if (!s_GuardBlockPending)
+        return;
+    s_GuardBlockPending = 0;
+
+    for (uint8_t i = 0; i < 3; i++) {
+        s_TargetValid[i] = 0;
+        s_TargetTick[i]  = 0;
+        PiCommand.GimbalTarget[i].Mask = 0;
+        PiCommand.GimbalVel[i].Tick    = 0;
+        GimbalTx.Rpm[i]                = 0.0f;
+        if (s_PosPidReady)
+            PID_Clear(&s_PosPid[i]);
+    }
+#if GIMBAL_YAW_USE_DM
+    s_YawCmdDps = 0.0f;
+#endif
+}
+#endif
 
 /* 把新到的角度目标收进位置环；目标先按软限位夹一刀。 */
 static void Gimbal_TakeTargets(uint32_t now)
@@ -497,6 +554,8 @@ void Gimbal_SendAxisSpeedFrames(void)
     Gimbal_GetRelDeg(q);
     if (!Guard_Fresh()) s_GuardReferenced = 0;
     int allow = s_GuardReferenced && Gimbal.isEnable && Guard_Allows(q, direction);
+    if (!allow && Gimbal.isEnable)
+        s_GuardBlockPending = 1;
 #endif
     for (uint8_t i = 0; i < 3; i++) {
         if (!s_AxisInstalled[i] || !GimbalTx.Addr[i])
@@ -598,6 +657,9 @@ void GimbalTask(void const* argument)
         /* ---- 位置环增益热更新 / 置零（人工把轴摆到固定位后上位机下发） ---- */
         Gimbal_ApplyTune();
         Gimbal_ApplyZero();
+#if GIMBAL_GEOMETRY_GUARD
+        Gimbal_HandleGuardBlock();
+#endif
 
         /* ---- 松轴（限位示教）：让电机控制板失能，人手可以拨动三轴 ----
            进入时连发两帧 F3 AB 00；期间不发 F6（见 Gimbal_SendAxisSpeedFrames），

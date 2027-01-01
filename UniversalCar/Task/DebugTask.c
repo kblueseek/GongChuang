@@ -23,7 +23,7 @@ void DebugTask(void const* argument)
         osDelayUntil(&PreviousWakeTime, DEBUG_TASK_UPDATE_TICK);
         DebugData.Value[0] = PiCommand.Enabled;      // 0=失能 1=使能
         DebugData.Value[1] = Imu.Yaw;                // 陀螺仪 yaw（新 MSPM0+XV7011，经 Imu_t 统一出口）
-        DebugData.Value[2] = Ops.RawYaw_deg;
+        DebugData.Value[2] = Ops.RawYaw_deg;         // OPS 原始 yaw（°），旧航向 PID 输出已不再占用该通道
         DebugData.Value[3] = PiCommand.Gripper;
         DebugData.Value[4] = Chassis.Wheel[0].Position.Real;
         DebugData.Value[5] = Chassis.Wheel[1].Position.Real;
@@ -42,8 +42,8 @@ void DebugTask(void const* argument)
 #endif
         DebugData.Value[7] = Gimbal.Lift.Motor.Position.Real;
         DebugData.Value[8] = Gimbal.Extend.Motor.Position.Real;
-        DebugData.Value[9] = Chassis.Pos.X;
-        DebugData.Value[10] = Chassis.Pos.Y;
+        DebugData.Value[9] = Chassis.Pos.X;          // 底盘世界系位置 X（m）
+        DebugData.Value[10] = Chassis.Pos.Y;         // 底盘世界系位置 Y（m）
 #endif
         DebugData.Value[11] = Receive.ErrorFlag;
 

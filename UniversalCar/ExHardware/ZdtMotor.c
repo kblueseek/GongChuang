@@ -8,7 +8,7 @@
 #include "header.h"
 
 #define ZDT_CHECKSUM 0x6B
-#define ZDT_TX_TIMEOUT_MS 1   /* 等空闲邮箱的最长时间（ms）：500k 下一帧约 250us，够等 3~4 次 */
+#define ZDT_TX_TIMEOUT_MS 1   /* 等空闲邮箱的最长时间（ms）：1 Mbps 下一帧约 130us，够等多次 */
 
 ZdtMotor_t* ZdtMotorList[8] = { NULL };
 

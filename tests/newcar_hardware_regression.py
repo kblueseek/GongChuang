@@ -9,9 +9,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def function(path, name):
+def function(path, name, prefix="static void "):
     text = (ROOT / path).read_text(encoding="utf-8-sig")
-    start = text.index("static void " + name + "(")
+    start = text.index(prefix + name + "(")
     brace = text.index("{", start)
     depth = 1
     end = brace + 1
@@ -28,8 +28,10 @@ STUB = r"""
 #include <string.h>
 double cos(double);
 double sin(double);
+double sqrt(double);
 static float cosf(float x){return (float)cos(x);}
 static float sinf(float x){return (float)sin(x);}
+static float sqrtf(float x){return (float)sqrt(x);}
 static float fabsf(float x){return x<0?-x:x;}
 #include <assert.h>
 #include <stdio.h>
@@ -85,12 +87,17 @@ static void HAL_DMA_IRQHandler(void*a){}
 static int HAL_CAN_AddTxMessage(void*a,void*b,void*c,void*d){return HAL_OK;}
 static void osThreadYield(void){}
 static struct {float Yaw;uint32_t LastOnlineTick;} Imu;
+static struct {float MaxSpeedX,MaxSpeedY;} PiTune;
 #endif
 """
 
 TEST = r"""
 #include "header.h"
 #include "DMMotor.c"
+#undef OPS_MOUNT_X_MM
+#undef OPS_MOUNT_Y_MM
+#define OPS_MOUNT_X_MM 100.0f
+#define OPS_MOUNT_Y_MM 0.0f
 #include "Ops.c"
 
 static void make_frame(uint8_t *f,uint8_t type,uint8_t len){
@@ -114,7 +121,9 @@ static void test_drivers(void){
     tick=4000;Ops.LastFrameTick=tick;Ops.CfgDone=1;Imu.LastOnlineTick=tick-300;
     Ops_Poll(tick);assert(!Ops.PosValid);
     Imu.LastOnlineTick=tick;Imu.Yaw=90;Ops.RawYaw_deg=0;Ops_Poll(tick);
-    float x,y;assert(Ops_GetPosition(&x,&y));assert(fabsf(x-0.567f)<0.001f && fabsf(y-1.234f)<0.001f);
+    float x,y;assert(Ops_GetPosition(&x,&y));
+    /* Imu.Yaw=90° + OPS_MOUNT_X_MM=100: 车体中心 = OPS位置 - R(90°)·(0.1,0) */
+    assert(fabsf(x-0.567f)<0.001f && fabsf(y-1.134f)<0.001f);
     tick+=OPS_TIMEOUT_MS;Ops_Poll(tick);assert(!Ops_GetPosition(&x,&y));
     DMMotor_t dm;
     DMMotor_Init(&dm,1,0,0,0.8f,-12.5f,12.5f,-30,30,-10,10);
@@ -138,8 +147,10 @@ static int ZdtMotor_IsOnline(Wheel*w){return 1;}
 static const float s_WheelDir[4]={WHEEL_FL_DIR,WHEEL_FR_DIR,WHEEL_RL_DIR,WHEEL_RR_DIR};
 #define WHEEL_M_PER_COUNT (2*PI*WHEEL_RADIUS_M/65536)
 /* ODOMETRY_FUNCTION */
+/* VECTOR_LIMIT_FUNCTION */
 /* Compile the production yaw speed/limit function with deterministic axis feedback. */
 static float s_MinDeg[3]={-100,-100,-100},s_MaxDeg[3]={100,100,100};
+static const float s_LimitDecel[3]={6000,6000,6000};
 static float s_Offset[3],s_CmdSign[3]={1,1,1};
 static uint8_t s_OffsetValid[3]={1,1,1};
 static float s_YawCmdDps,axisPosition;
@@ -160,11 +171,18 @@ int main(void){
  Chassis.Wheel[2].Position.RawCount+=655;Chassis.Wheel[3].Position.RawCount-=655;
  Chassis_OdometryUpdate();assert(Chassis.Pos.X>10 && Chassis.Pos.X<10.01f);
  opsAvailable=1;tick+=10;Chassis_OdometryUpdate();assert(Chassis.Pos.X==10);
+ PiTune.MaxSpeedX=1.0f;PiTune.MaxSpeedY=0.5f;
+ float vx=2.0f,vy=1.0f;Chassis_LimitVectorXY(&vx,&vy);
+ assert(fabsf(vx-1.0f)<1e-5f && fabsf(vy-0.5f)<1e-5f);
+ vx=0.1f;vy=2.0f;Chassis_LimitVectorXY(&vx,&vy);
+ assert(fabsf(vx-0.025f)<1e-6f && fabsf(vy-0.5f)<1e-6f);
+ PiTune.MaxSpeedX=0.0f;vx=1.0f;vy=0.2f;Chassis_LimitVectorXY(&vx,&vy);
+ assert(vx==0.0f && fabsf(vy-0.2f)<1e-6f);
  axisPosition=96;s_YawCmdDps=120;Gimbal_SetAxisSpeed(0,120);assert(GimbalTx.Rpm[0]==0 && s_YawCmdDps==0);
  Gimbal_SetAxisSpeed(0,-120);assert(GimbalTx.Rpm[0]<0);
  s_YawCmdDps=-120;axisPosition=-96;Gimbal_SetAxisSpeed(0,-120);assert(GimbalTx.Rpm[0]==0);
  Gimbal_SetAxisSpeed(0,120);assert(GimbalTx.Rpm[0]>0);
- puts("PASS: OPS frames/CRC/ACK/timeout/IMU freshness; DM length/ID/first frame/unwrap; odometry speed/fallback; yaw limits/return");
+ puts("PASS: OPS frames/CRC/ACK/timeout/IMU freshness/mount offset; DM length/ID/first frame/unwrap; odometry speed/fallback; vector limit; yaw limits/return");
  return 0;
 }
 """
@@ -177,10 +195,13 @@ def main():
         work=Path(work)
         (work/"header.h").write_text(STUB,encoding="utf-8")
         text=TEST.replace("/* ODOMETRY_FUNCTION */",function("UniversalCar/Task/ChassisTask.c","Chassis_OdometryUpdate"))
-        text=text.replace("/* GIMBAL_FUNCTION */",function("UniversalCar/Task/GimbalTask.c","Gimbal_SetAxisSpeed"))
+        text=text.replace("/* VECTOR_LIMIT_FUNCTION */",function("UniversalCar/Task/ChassisTask.c","Chassis_LimitVectorXY"))
+        text=text.replace("/* GIMBAL_FUNCTION */",
+            function("UniversalCar/Task/GimbalTask.c","Gimbal_LimitSpeedByRange","static float ")+"\n"+
+            function("UniversalCar/Task/GimbalTask.c","Gimbal_SetAxisSpeed"))
         source=work/"test.c";source.write_text(text,encoding="utf-8")
         binary=work/"test.exe"
-        subprocess.run([args.cc,"-I"+str(work),"-I"+str(ROOT/"UniversalCar/ExHardware"),"-I"+str(ROOT/"UniversalCar/Core/Inc"),str(source),"-o",str(binary)],check=True)
+        subprocess.run([args.cc,"-I"+str(work),"-I"+str(ROOT/"UniversalCar/ExHardware"),"-I"+str(ROOT/"UniversalCar/Core/Inc"),str(source),"-o",str(binary),"-lm"],check=True)
         subprocess.run([str(binary)],check=True)
 
 if __name__=="__main__":main()

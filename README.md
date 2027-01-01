@@ -8,6 +8,7 @@
 - 底盘：4 × ZDT（地址 1–4）；升降/伸缩：2 × ZDT（地址 6/7）。ZDT 使用 CAN1 扩展帧。
 - 云台 yaw：达妙 DM4310，CAN1 标准帧 MIT 模式，控制 ID=1、反馈 Master ID=0。与 ZDT 共用 **1 Mbps** 总线；当前不注册 ZDT 地址 5。
 - 里程计：OPS Odom1_lite，UART4 PC10/PC11，921600 8N1，DMA 循环接收。初始化并与 IMU 对齐后提供 x/y；不可用时回退四轮编码器积分。轮速/实际车速始终由编码器计算。
+- OPS 安装偏心：`OPS_MOUNT_X_MM` / `OPS_MOUNT_Y_MM`（车体系，+X 车头、+Y 车左）默认 0/0；`Ops_GetPosition` 按当前 `Imu.Yaw` 把随车旋转的偏置反算掉，车原地自转时底盘位置得到的是旋转中心。标定见 [OPS与达妙接入及联调](docs/硬件/OPS与达妙接入及联调.md)。
 - 航向：当前 `IMU_USE_MSPM0=1`，MSPM0G3507 + XV7011 接 USART3 PB10/PB11，115200；保留 JY901S 宏切换兼容。
 - 树莓派：USART6 PC6/PC7，115200，有线双向 PiComm。BLE 上行、LoRa 下行均关闭；UART4 已归 OPS，不得接 LoRa。
 - 夹爪/载物盘/相机：TIM3 三路舵机；补光灯：TIM2_CH1 PA5。

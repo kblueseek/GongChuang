@@ -49,9 +49,10 @@ enum
 #define ZDT_OFFLINE_MS      200
 
 /* 电机编码器反馈周期（ms）：底盘 4 轮定时返回实时位置(0x36)的间隔，用于里程计/位置闭环。
-   值越小反馈越密、速度估计越准，但 CAN 总线占用越高（500K 下每轴返回约占 1000/周期 帧/s）。
+   值越小反馈越密、速度估计越准，但 CAN 总线占用越高（当前 1 Mbps 下 6 路 ZDT
+   各 100Hz + 达妙 200Hz 回传仍有余量）。
    本轮改版把云台三轴的指令从 0xAA 广播改成单机帧、底盘也降到 100Hz，总线腾出了余量，
-   先统一用 10ms=100Hz：4 轮 + 3 轴 7 路反馈 = 700 帧/s，加上速度指令仍在线性区间。
+   先统一用 10ms=100Hz：4 轮 + 2 轴 ZDT 6 路反馈 + 达妙 = 当前组合。
    里程计位置用 RawCount 差分积分、与反馈疏密无关、仍然精确；先按 10ms 跑，稳定后再提频率。 */
 #define ZDT_FEEDBACK_PERIOD_MS  10
 
@@ -209,6 +210,19 @@ enum
 #define GIMBAL_LIFT_CMD_SIGN     1.0f
 #define GIMBAL_EXTEND_CMD_SIGN   1.0f
 
+/* 软限位提前减速：朝限位方向运动时按 v <= sqrt(2*a*(剩余距离-margin)) 限制速度，
+   不再在距限位固定 5° 处把满速直接清零，减少冲击/过冲。
+   a 取不大于该轴实际可用的最大减速度（速度限幅改大后要复核）；
+   margin 是硬停止余量（°），保留原来的 5°，反馈延迟/制动距离由它兜底。 */
+#if GIMBAL_YAW_USE_DM
+#define GIMBAL_YAW_LIMIT_DECEL_DEG_S2      DM_YAW_ACC_DEG_S2
+#else
+#define GIMBAL_YAW_LIMIT_DECEL_DEG_S2      6000.0f
+#endif
+#define GIMBAL_LIFT_LIMIT_DECEL_DEG_S2       6000.0f
+#define GIMBAL_EXTEND_LIMIT_DECEL_DEG_S2     6000.0f
+#define GIMBAL_LIMIT_STOP_MARGIN_DEG         5.0f
+
 /* ==================== 树莓派链路（无线） ==================== */
 /* 上行：树莓派 --BLE--> F407（USART2 / PA2 PA3，二进制 PiComm 帧）
    下行：F407 --LoRa--> 树莓派（UART4 / PC10=TX PC11=RX，只发不收） */
@@ -231,6 +245,16 @@ enum
 #define OPS_TIMEOUT_MS         300      /* 这么久没有遥测帧 → 判离线，自动回退编码器 */
 #define OPS_SEND_PERIOD_MS     10       /* 遥测周期：10=100Hz，20=50Hz */
 #define OPS_WHEEL_DIAMETER_MM  48       /* OPS 测量轮直径（40~55），5m 直线实测微调 */
+
+/* OPS 安装位置相对车体旋转中心（车体系，mm）：+X 车头、+Y 车左。
+   OPS 输出的是 OPS 模块自身的全局位置；模块装偏时，原地自转会让 OPS 位置
+   绕旋转中心画圆。Ops_GetPosition 用当前车头朝向 Imu.Yaw 把这个随车旋转的
+   偏置反算掉，底盘里程计得到的是车体旋转中心。0/0 = OPS 就在旋转中心。
+   标定：原地自转 360°，OPS 原始 X/Y 轨迹的圆心就是旋转中心；把圆心到
+   某帧 OPS 位置的向量按该帧车头方向投到车体系，即 (dx, dy)。
+   方向/轮径先按 OPS_SWAP_XY / OPS_X_SIGN / OPS_Y_SIGN 调好，再标这个。 */
+#define OPS_MOUNT_X_MM         0.0f
+#define OPS_MOUNT_Y_MM         0.0f
 
 /* 安装方向标定：先看"车往前开 1m"时 OPS 的哪个字段在涨、涨多少。
    - 涨的是 Y 而不是 X → OPS_SWAP_XY 置 1
